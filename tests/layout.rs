@@ -6,7 +6,6 @@ const TOP_LEVEL_FOLDERS: &[&str] = &[".github", "docs-assets", "harness", "setup
 const TOP_LEVEL_FILES: &[&str] = &[
     ".gitattributes",
     ".gitignore",
-    ".lint-baseline.json",
     "Cargo.lock",
     "Cargo.toml",
     "LICENSE-APACHE",

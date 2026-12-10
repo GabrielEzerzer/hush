@@ -1,14 +1,23 @@
 # Tests for hush's layer rules in rules/hush-layers.yml: each rule fires on a bad sample and not on a good one.
+import importlib.util
+import shutil
 import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
 
-from test_rules import scan_matches, setUpModule
+RATCHET = Path(__file__).resolve().parent.parent / "ratchet"
+loader = SourceFileLoader("ratchet", str(RATCHET))
+ratchet = importlib.util.module_from_spec(importlib.util.spec_from_loader("ratchet", loader))
+loader.exec_module(ratchet)
 
 
 def fired(files):
-    return sorted((m["file"].replace("\\", "/").removeprefix("./"), m["ruleId"]) for m in scan_matches(files)
-                  if m["ruleId"].startswith("hush-"))
+    found = ratchet.rule_findings(shutil.which("ast-grep"),
+                                  {name: (text, set(range(1, text.count("\n") + 2))) for name, text in files.items()})
+    return sorted((path, message.split(":")[0]) for path, _, message in found if message.startswith("hush-"))
 
 
+@unittest.skipUnless(shutil.which("ast-grep"), "ast-grep is not on PATH")
 class Layers(unittest.TestCase):
     def check(self, rule, bad, good):
         for name, text in bad.items():

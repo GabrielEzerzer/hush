@@ -151,7 +151,7 @@ For hosted apps such as Vercel, the platform keeps its own copy of the productio
 cargo test                    # unit tests and end-to-end tests against the built binary
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-python setup/lint/ratchet     # no code comments, and the module layering in setup/lint/rules/hush-layers.yml
+python setup/lint/ratchet --base origin/main  # no added code comments, and the module layering in setup/lint/rules/hush-layers.yml
 python -m unittest discover -s setup/lint/tests
 ```
 
