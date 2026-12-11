@@ -7,6 +7,8 @@ const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul"];
 const LOADER_VARIABLES: &[&str] = &[
     "NODE_OPTIONS",
     "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
     "BASH_ENV",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
@@ -17,6 +19,17 @@ const LOADER_VARIABLES: &[&str] = &[
     "PATHEXT",
     "COMSPEC",
 ];
+
+const NPM_CONFIG: &str = "npm_config_";
+
+fn startup_variable(s: &str) -> Option<&'static str> {
+    if s.get(..NPM_CONFIG.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(NPM_CONFIG))
+    {
+        return Some(NPM_CONFIG);
+    }
+    LOADER_VARIABLES.iter().copied().find(|v| v.eq_ignore_ascii_case(s))
+}
 
 pub fn check_path_name(kind: &str, s: &str) -> Result<()> {
     let charset = s
@@ -46,14 +59,20 @@ pub fn check_secret_name(s: &str) -> Result<()> {
         first && rest && s.len() <= 256,
         "invalid secret name '{s}': use letters, digits and '_', not starting with a digit"
     );
-    if let Some(var) = LOADER_VARIABLES.iter().find(|v| v.eq_ignore_ascii_case(s)) {
-        let same = if *var == s {
-            String::new()
-        } else {
-            format!(" (the same variable as {var} on Windows)")
+    if let Some(var) = startup_variable(s) {
+        let (same, why) = match var {
+            NPM_CONFIG => (
+                String::new(),
+                "npm reads every npm_config_ variable as a setting, and settings such as node-options and script-shell decide what its scripts run",
+            ),
+            var if var == s => (String::new(), "it decides which code a program loads when it starts"),
+            var => (
+                format!(" (the same variable as {var} on Windows)"),
+                "it decides which code a program loads when it starts",
+            ),
         };
         bail!(
-            "{s}{same} is not stored: it decides which code a program loads when it starts, so under `hush run` a value from an untrusted .env file could run code. Set it in your shell or start script instead. Nothing was stored."
+            "{s}{same} is not stored: {why}, so under `hush run` a value from an untrusted .env file could run code. Set it in your shell or start script instead. Nothing was stored."
         );
     }
     Ok(())
@@ -172,7 +191,7 @@ mod tests {
             at in any::<proptest::sample::Index>(),
         ) {
             let good = format!("{head}{tail}");
-            prop_assume!(!LOADER_VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(&good)));
+            prop_assume!(startup_variable(&good).is_none());
             prop_assert!(check_secret_name(&good).is_ok());
             let mut broken: Vec<char> = good.chars().collect();
             broken.insert(at.index(broken.len() + 1), bad.chars().next().unwrap());

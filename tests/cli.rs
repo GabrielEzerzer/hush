@@ -728,6 +728,11 @@ fn names_that_change_how_a_program_starts_are_refused() {
         ("LD_PRELOAD", "LD_PRELOAD"),
         ("DYLD_INSERT_LIBRARIES", "DYLD_INSERT_LIBRARIES"),
         ("Path", "PATH"),
+        ("JDK_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"),
+        ("_java_options", "_JAVA_OPTIONS"),
+        ("npm_config_node_options", "npm_config_node_options"),
+        ("NPM_CONFIG_SCRIPT_SHELL", "NPM_CONFIG_SCRIPT_SHELL"),
+        ("Npm_Config_Script_Shell", "Npm_Config_Script_Shell"),
     ] {
         let r = env
             .hush_in(&["set", name], "--require ./x.js\n")
@@ -750,7 +755,14 @@ fn names_that_change_how_a_program_starts_are_refused() {
     assert!(!r.stderr().contains("x.js"), "{}", r.stderr());
     assert!(!env.file("demo", "dev").exists());
 
+    fs::write(&src, "GOOD=1\nNPM_CONFIG_NODE_OPTIONS=\"--require ./x.js\"\n").unwrap();
+    env.hush(&["import", src.to_str().unwrap()])
+        .fails()
+        .stderr_has("NPM_CONFIG_NODE_OPTIONS is not stored: npm reads every npm_config_ variable");
+    assert!(!env.file("demo", "dev").exists());
+
     env.set(&["NODE_ENV"], "development");
+    env.set(&["NPM_TOKEN"], "token");
     env.set(&["PATH_PREFIX"], "/api");
 }
 
