@@ -3,18 +3,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, MasterKey};
 use crate::names::check_path_name;
 
-pub type Secrets = BTreeMap<String, String>;
+pub type Secrets = BTreeMap<String, Zeroizing<String>>;
 
 const FORMAT: u32 = 1;
 
@@ -22,6 +23,106 @@ const FORMAT: u32 = 1;
 struct Meta {
     version: u32,
     key_id: String,
+}
+
+#[derive(Default)]
+pub struct SecretBuf(Zeroizing<Vec<u8>>);
+
+impl SecretBuf {
+    pub fn into_inner(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
+
+    pub fn read_from(mut reader: impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
+        let mut out = SecretBuf::default();
+        let mut chunk = Zeroizing::new(vec![0u8; 64 * 1024]);
+        loop {
+            match reader.read(&mut chunk[..]) {
+                Ok(0) => return Ok(out.into_inner()),
+                Ok(n) => out.write_all(&chunk[..n])?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Write for SecretBuf {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity()).max(64)));
+            bigger.extend_from_slice(&self.0);
+            self.0 = bigger;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn to_json(secrets: &Secrets, pretty: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let view: BTreeMap<&str, &str> = secrets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut out = SecretBuf::default();
+    if pretty {
+        serde_json::to_writer_pretty(&mut out, &view)?;
+    } else {
+        serde_json::to_writer(&mut out, &view)?;
+    }
+    Ok(out.into_inner())
+}
+
+fn from_json(plain: &[u8]) -> Option<Secrets> {
+    let raw: BTreeMap<String, &RawValue> = serde_json::from_slice(plain).ok()?;
+    raw.into_iter()
+        .map(|(name, value)| Some((name, json_string(value.get())?)))
+        .collect()
+}
+
+fn json_string(raw: &str) -> Option<Zeroizing<String>> {
+    let body = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = Zeroizing::new(String::with_capacity(body.len()));
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => {
+                let high = hex4(&mut chars)?;
+                if (0xD800..0xDC00).contains(&high) {
+                    if (chars.next()?, chars.next()?) != ('\\', 'u') {
+                        return None;
+                    }
+                    let low = hex4(&mut chars)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))?
+                } else {
+                    char::from_u32(high)?
+                }
+            }
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn hex4(chars: &mut std::str::Chars) -> Option<u32> {
+    (0..4).try_fold(0, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?))
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -326,8 +427,7 @@ impl Vault {
         };
         let plain = crypto::open(&self.key, &Self::aad(project, env), &data)
             .with_context(|| format!("reading {}", file.display()))?;
-        let secrets =
-            serde_json::from_slice(&plain).map_err(|_| anyhow::anyhow!("{} holds invalid data", file.display()))?;
+        let secrets = from_json(&plain).with_context(|| format!("{} holds invalid data", file.display()))?;
         Ok(Some(secrets))
     }
 
@@ -343,7 +443,7 @@ impl Vault {
 
         let mut secrets = self.read(project, env)?.unwrap_or_default();
         let out = change(&mut secrets)?;
-        let plain = Zeroizing::new(serde_json::to_vec(&secrets)?);
+        let plain = to_json(&secrets, false)?;
         let sealed = crypto::seal(&self.key, &Self::aad(project, env), &plain)?;
 
         let mut tmp = NamedTempFile::new_in(&dir).context("creating a temporary file in the vault")?;
@@ -354,6 +454,88 @@ impl Vault {
             .with_context(|| format!("replacing {}", file.display()))?;
         drop(lock);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod freed_memory {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const MARKER: &str = "qx7-secret-marker-9f3b";
+    static FREED_WITH_MARKER: AtomicUsize = AtomicUsize::new(0);
+
+    struct ScanOnFree;
+
+    unsafe impl GlobalAlloc for ScanOnFree {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+            if block.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
+                FREED_WITH_MARKER.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: ScanOnFree = ScanOnFree;
+
+    pub(crate) fn freed_with_marker() -> usize {
+        FREED_WITH_MARKER.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn secret(repeats: usize, tail: &str) -> Zeroizing<String> {
+        let mut s = Zeroizing::new(String::with_capacity(repeats * MARKER.len() + tail.len()));
+        for _ in 0..repeats {
+            s.push_str(MARKER);
+        }
+        s.push_str(tail);
+        s
+    }
+
+    struct SmallReads<'a>(&'a [u8]);
+
+    impl io::Read for SmallReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = out.len().min(100).min(self.0.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn no_freed_block_still_holds_a_secret_value() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| {
+                s.insert("PLAIN".into(), secret(20, ""));
+                s.insert("ESCAPED".into(), secret(1, "\n\"$\\\u{1}/é😀"));
+                Ok(())
+            })
+            .unwrap();
+        let secrets = vault.read("demo", "dev").unwrap().unwrap();
+        assert_eq!(secrets["ESCAPED"].as_str(), secret(1, "\n\"$\\\u{1}/é😀").as_str());
+        drop(to_json(&secrets, true).unwrap());
+        drop(secrets);
+
+        let input = secret(400, "");
+        let read = SecretBuf::read_from(SmallReads(input.as_bytes())).unwrap();
+        assert_eq!(&read[..], input.as_bytes());
+        drop(read);
+        drop(input);
+
+        assert_eq!(freed_with_marker(), 0);
     }
 }
 
@@ -423,6 +605,28 @@ mod tests {
         assert!(message.starts_with("reading the hush key: "), "{message}");
     }
 
+    #[test]
+    fn json_strings_decode_like_serde_json() {
+        for raw in [
+            r#""""#,
+            r#""\ud83d\ude00 \u00e9 \/ \b\f\n\r\t \" \\""#,
+            r#""\ud83d""#,
+            r#""\ude00""#,
+            r#""\ud83d\u0041""#,
+            r#""\ud83dx""#,
+            r#""\x""#,
+            r#""\u12g4""#,
+            "1",
+            "{}",
+        ] {
+            assert_eq!(
+                json_string(raw).as_deref().map(String::as_str),
+                serde_json::from_str::<String>(raw).ok().as_deref(),
+                "{raw}"
+            );
+        }
+    }
+
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
 
@@ -439,6 +643,26 @@ mod tests {
         #![proptest_config(seeded())]
 
         #[test]
+        fn any_string_round_trips_through_the_vault_json(
+            value in "(?s).{0,40}",
+            escapes in r#"(\\["\\/bfnrt]|\\u[0-9a-fA-F]{4}|[^"\\\x00-\x1f]){0,20}"#,
+        ) {
+            let raw = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(json_string(&raw), Some(Zeroizing::new(value.clone())));
+            let raw = format!("\"{escapes}\"");
+            prop_assert_eq!(json_string(&raw), serde_json::from_str::<String>(&raw).ok().map(Zeroizing::new));
+            let secrets: Secrets = [
+                ("A".to_owned(), Zeroizing::new(value.clone())),
+                ("B_2".to_owned(), Zeroizing::new(escapes)),
+            ]
+            .into();
+            let plain: BTreeMap<&str, &str> = secrets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            prop_assert_eq!(&to_json(&secrets, false).unwrap()[..], &serde_json::to_vec(&plain).unwrap()[..]);
+            prop_assert_eq!(&to_json(&secrets, true).unwrap()[..], &serde_json::to_vec_pretty(&plain).unwrap()[..]);
+            prop_assert_eq!(from_json(&serde_json::to_vec(&plain).unwrap()), Some(secrets));
+        }
+
+        #[test]
         fn updates_read_back_as_one_map_and_never_reach_the_disk_in_plaintext(
             writes in proptest::collection::vec(("[A-Z_][A-Z0-9_]{0,8}", "[^\u{0}]{8,40}"), 1..6),
         ) {
@@ -452,11 +676,11 @@ mod tests {
             for (name, value) in &writes {
                 vault
                     .update("demo", "dev", |s| {
-                        s.insert(name.clone(), value.clone());
+                        s.insert(name.clone(), Zeroizing::new(value.clone()));
                         Ok(())
                     })
                     .unwrap();
-                expected.insert(name.clone(), value.clone());
+                expected.insert(name.clone(), Zeroizing::new(value.clone()));
             }
             prop_assert_eq!(vault.read("demo", "dev").unwrap(), Some(expected));
 

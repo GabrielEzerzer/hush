@@ -6,7 +6,7 @@ mod style;
 mod vault;
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::names::{check_case_clash, check_path_name, check_secret_name, check_secret_value, is_prod};
 use crate::style::{ACCENT, BRAND, DIM, ERR, HEADER, OK, paint};
-use crate::vault::{Secrets, Vault};
+use crate::vault::{SecretBuf, Secrets, Vault};
 
 #[derive(Parser)]
 #[command(
@@ -200,7 +200,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             check_secret_value(name, &value)?;
             let replaced = vault.update(&project, &env, |s| {
                 check_case_clash(s.keys().map(String::as_str), name, &format!("{project}/{env}"))?;
-                Ok(s.insert(name.clone(), value.to_string()).is_some())
+                Ok(s.insert(name.clone(), value).is_some())
             })?;
             eprintln!(
                 "{} {} in {}.",
@@ -259,7 +259,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                         writeln!(out, "{}", *dotenv_line(k, v))?;
                     }
                 }
-                Format::Json => writeln!(out, "{}", *Zeroizing::new(serde_json::to_string_pretty(&secrets)?))?,
+                Format::Json => {
+                    out.write_all(&vault::to_json(&secrets, true)?)?;
+                    writeln!(out)?;
+                }
             }
         }
         Cmd::Run { ref command } => {
@@ -443,10 +446,7 @@ fn read_value(name: &str) -> Result<Zeroizing<String>> {
         ensure!(!value.is_empty(), "no value entered; nothing stored");
         return Ok(value);
     }
-    let mut buf = Zeroizing::new(Vec::new());
-    io::stdin()
-        .read_to_end(&mut buf)
-        .context("reading the value from stdin")?;
+    let buf = SecretBuf::read_from(io::stdin().lock()).context("reading the value from stdin")?;
     let text = std::str::from_utf8(&buf).context("the value must be UTF-8 text")?;
     let text = text
         .strip_suffix('\n')
@@ -482,10 +482,7 @@ fn import(cli: &Cli, home: PathBuf, file: &std::path::Path) -> Result<()> {
         for k in pairs.keys() {
             check_case_clash(s.keys().map(String::as_str), k, &place)?;
         }
-        Ok(pairs
-            .into_iter()
-            .filter(|(k, v)| s.insert(k.clone(), v.to_string()).is_some())
-            .count())
+        Ok(pairs.into_iter().filter_map(|(k, v)| s.insert(k, v)).count())
     })?;
     eprintln!(
         "{} {total} {} into {} {}.",
@@ -574,7 +571,7 @@ fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usiz
 }
 
 fn dotenv_line(name: &str, value: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(name.len() + value.len() + 4));
+    let mut out = Zeroizing::new(String::with_capacity(name.len() + 2 * value.len() + 3));
     out.push_str(name);
     out.push_str("=\"");
     for c in value.chars() {
@@ -600,6 +597,14 @@ mod tests {
         assert!(!shows_recovery_key(true, true), "printed into an agent's shell");
         assert!(!shows_recovery_key(false, false));
         assert!(!shows_recovery_key(false, true));
+    }
+
+    #[test]
+    fn a_dotenv_line_leaves_no_freed_copy_of_its_value() {
+        let value = vault::freed_memory::secret(1, "\n\"$\\\n\"$\\");
+        drop(dotenv_line("NAME", &value));
+        drop(value);
+        assert_eq!(vault::freed_memory::freed_with_marker(), 0);
     }
 
     use proptest::prelude::*;
