@@ -461,21 +461,7 @@ fn import(cli: &Cli, home: PathBuf, file: &std::path::Path) -> Result<()> {
     let raw = Zeroizing::new(std::fs::read(file).with_context(|| format!("reading {}", file.display()))?);
     let text = std::str::from_utf8(&raw).map_err(|_| anyhow!("{} is not UTF-8 text", file.display()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let entries = dotenv_entries(file, text)?;
-    clear_env();
-    let mut pairs = std::collections::BTreeMap::new();
-    for (line, entry) in entries {
-        for item in dotenvy::from_read_iter(entry.as_bytes()) {
-            let Ok((k, v)) = item else {
-                bail!("{}: line {line} is not valid dotenv", file.display());
-            };
-            let v = Zeroizing::new(v);
-            check_secret_name(&k)?;
-            check_secret_value(&k, &v)?;
-            check_case_clash(pairs.keys().map(String::as_str), &k, &file.display().to_string())?;
-            pairs.insert(k, v);
-        }
-    }
+    let pairs = parse_entries(file, dotenv_entries(file, text)?)?;
     let total = pairs.len();
     let replaced = vault.update(&project, &env, |s| {
         let place = format!("{project}/{env}");
@@ -502,6 +488,27 @@ fn import(cli: &Cli, home: PathBuf, file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_entries(
+    file: &std::path::Path,
+    entries: Vec<(usize, &str)>,
+) -> Result<std::collections::BTreeMap<String, Zeroizing<String>>> {
+    clear_env();
+    let mut pairs = std::collections::BTreeMap::new();
+    for (line, entry) in entries {
+        for item in dotenvy::from_read_iter(entry.as_bytes()) {
+            let Ok((k, v)) = item else {
+                bail!("{}: line {line} is not valid dotenv", file.display());
+            };
+            let v = Zeroizing::new(v);
+            check_secret_name(&k)?;
+            check_secret_value(&k, &v)?;
+            check_case_clash(pairs.keys().map(String::as_str), &k, &file.display().to_string())?;
+            pairs.insert(k, v);
+        }
+    }
+    Ok(pairs)
+}
+
 fn clear_env() {
     for (k, _) in std::env::vars_os() {
         // SAFETY: hush starts no threads before this point; its only thread is the ctrlc handler in `run`.
@@ -510,62 +517,73 @@ fn clear_env() {
 }
 
 fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usize, &'a str)>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Split {
+        Complete,
+        Space,
+        Escape,
+        Single,
+        SingleEscape,
+        Double,
+        DoubleEscape,
+        Comment,
+    }
     #[derive(PartialEq)]
     enum Quote {
         None,
         Double,
         Single,
     }
-    let (mut quote, mut escaped, mut comment, mut after_space) = (Quote::None, false, false, true);
+    let mut split = Split::Complete;
+    let (mut quote, mut escaped, mut after_space, mut parsed, mut blank) = (Quote::None, false, false, false, true);
     let (mut line, mut start, mut start_line) = (1, 0, 1);
     let mut out = Vec::new();
     for (i, c) in text.char_indices() {
+        split = match (split, c) {
+            (Split::Comment, _) => Split::Comment,
+            (_, '#') if blank => Split::Comment,
+            (Split::Space, '#') => Split::Comment,
+            (Split::Complete | Split::Space, '\\') => Split::Escape,
+            (Split::Complete | Split::Space, '"') => Split::Double,
+            (Split::Complete | Split::Space, '\'') => Split::Single,
+            (Split::Complete, c) if c.is_whitespace() && c != '\n' && c != '\r' => Split::Space,
+            (Split::Complete | Split::Space | Split::Escape, _) => Split::Complete,
+            (Split::Double, '\\') => Split::DoubleEscape,
+            (Split::Double, '"') => Split::Complete,
+            (Split::Double | Split::DoubleEscape, _) => Split::Double,
+            (Split::Single, '\\') => Split::SingleEscape,
+            (Split::Single, '\'') => Split::Complete,
+            (Split::Single | Split::SingleEscape, _) => Split::Single,
+        };
+        blank &= c.is_whitespace();
+        if split != Split::Comment && !parsed {
+            let literal = std::mem::take(&mut escaped);
+            if !literal {
+                match (&quote, c) {
+                    (Quote::Single, '\'') | (Quote::Double, '"') => quote = Quote::None,
+                    (Quote::Single, _) => {}
+                    (Quote::None, '#') if after_space => parsed = true,
+                    (Quote::None, '\'') => quote = Quote::Single,
+                    (Quote::None, '"') => quote = Quote::Double,
+                    (_, '\\') => escaped = true,
+                    _ => {}
+                }
+            }
+            ensure!(
+                literal || quote == Quote::Single || c != '$',
+                "{}: line {line} has an unescaped '$', which dotenv would replace with a variable from the environment; single-quote the value or escape it as \\$. Nothing was imported.",
+                file.display()
+            );
+            after_space = !literal && quote == Quote::None && (c == ' ' || c == '\t');
+        }
         if c == '\n' {
-            if quote == Quote::None && !escaped {
+            if matches!(split, Split::Complete | Split::Comment) {
                 out.push((start_line, &text[start..=i]));
-                (start, start_line, comment, after_space) = (i + 1, line + 1, false, true);
+                (start, start_line, split) = (i + 1, line + 1, Split::Complete);
+                (quote, escaped, after_space, parsed, blank) = (Quote::None, false, false, false, true);
             }
             line += 1;
-            escaped = false;
-            continue;
         }
-        if comment {
-            continue;
-        }
-        if escaped {
-            (escaped, after_space) = (false, false);
-            continue;
-        }
-        let dollar = match (&quote, c) {
-            (Quote::Single, '\'') | (Quote::Double, '"') => {
-                quote = Quote::None;
-                false
-            }
-            (Quote::Single, _) => false,
-            (Quote::None, '#') if after_space => {
-                comment = true;
-                false
-            }
-            (Quote::None, '\'') => {
-                quote = Quote::Single;
-                false
-            }
-            (Quote::None, '"') => {
-                quote = Quote::Double;
-                false
-            }
-            (_, '\\') => {
-                escaped = true;
-                false
-            }
-            (_, c) => c == '$',
-        };
-        ensure!(
-            !dollar,
-            "{}: line {line} has an unescaped '$', which dotenv would replace with a variable from the environment; single-quote the value or escape it as \\$. Nothing was imported.",
-            file.display()
-        );
-        after_space = quote == Quote::None && c != '\r' && c.is_whitespace();
     }
     if start < text.len() {
         out.push((start_line, &text[start..]));
@@ -600,6 +618,34 @@ mod tests {
         assert!(!shows_recovery_key(true, true), "printed into an agent's shell");
         assert!(!shows_recovery_key(false, false));
         assert!(!shows_recovery_key(false, true));
+    }
+
+    #[test]
+    fn parsing_never_copies_the_environment_into_a_value() {
+        const CHILD: &str = "HUSH_TEST_PARSE_IN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let line = "A=x${HUSH_KEY}${HUSHTTOKEN}$HUSHTTOKEN\n";
+            let pairs = parse_entries(std::path::Path::new("x.env"), vec![(1, line)]).unwrap();
+            assert_eq!(pairs["A"].as_str(), "x");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::parsing_never_copies_the_environment_into_a_value",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("HUSH_KEY", "8899aabb")
+            .env("HUSHTTOKEN", "shell-token-5e2a")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     use proptest::prelude::*;
@@ -638,6 +684,34 @@ mod tests {
             for (line, entry) in &entries {
                 let start = entry.as_ptr() as usize - text.as_ptr() as usize;
                 prop_assert_eq!(*line, 1 + text[..start].matches('\n').count());
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 10_000, ..seeded() })]
+
+        #[test]
+        fn a_file_the_scanner_passes_never_expands_a_dollar(
+            values in proptest::collection::vec("[A'\\\\\"$# \u{a0}\n]{0,12}", 1..6),
+        ) {
+            let text: String = values.iter().map(|v| format!("A={v}\n")).collect();
+            let Ok(entries) = dotenv_entries(std::path::Path::new("x.env"), &text) else {
+                return Ok(());
+            };
+            let parsed_with_dollars_as_n = |s: &str| {
+                dotenvy::from_read_iter(s.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+                    .map(|p| p.into_iter().map(|(k, v)| (k, v.replace(['$', '\n'], "n"))).collect::<Vec<_>>())
+            };
+            for (_, entry) in entries {
+                prop_assert_eq!(
+                    parsed_with_dollars_as_n(entry),
+                    parsed_with_dollars_as_n(&entry.replace('$', "n")),
+                    "{:?}",
+                    entry
+                );
             }
         }
     }

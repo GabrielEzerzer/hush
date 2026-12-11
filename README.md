@@ -99,6 +99,8 @@ To pipe a value in, for example from a script: `printf '%s' "$VALUE" | hush set 
 
 Secret names that differ only in case, such as `db_url` and `DB_URL`, are refused in one environment, because Windows treats them as one variable.
 
+`hush set` and `hush import` refuse names that decide which code a program loads when it starts: `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `BASH_ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT` and `COMSPEC`, in any casing. A dotenv library reads its file after the program has started, so these lines do little there, but `hush run` sets them before the program starts, where a value from an untrusted `.env` file could run code. Set them in your shell or start script instead. A name stored before this check still reaches `hush run`; remove it with `hush rm`.
+
 `hush import` refuses a file that holds a `$` outside single quotes, unless it is escaped as `\$` or sits in a comment. Dotenv parsers replace `$NAME` and `${NAME}` with variables from the environment, so such a file could copy `HUSH_KEY` or a shell token into a stored value. As a second safeguard, `hush import` empties its own environment before it parses the file, so a `$` the check misses has nothing to copy. The error names the line; single-quote the value or escape the `$`, then import again. Nothing is written until the whole file passes. Parse errors name the file and line but never show the line's content, since it may hold a value. A UTF-8 byte order mark at the start of the file, which some Windows editors add, is ignored.
 
 ## Environments

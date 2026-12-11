@@ -4,6 +4,20 @@ use anyhow::{Result, bail, ensure};
 
 const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul"];
 
+const LOADER_VARIABLES: &[&str] = &[
+    "NODE_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "BASH_ENV",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+];
+
 pub fn check_path_name(kind: &str, s: &str) -> Result<()> {
     let charset = s
         .bytes()
@@ -32,6 +46,16 @@ pub fn check_secret_name(s: &str) -> Result<()> {
         first && rest && s.len() <= 256,
         "invalid secret name '{s}': use letters, digits and '_', not starting with a digit"
     );
+    if let Some(var) = LOADER_VARIABLES.iter().find(|v| v.eq_ignore_ascii_case(s)) {
+        let same = if *var == s {
+            String::new()
+        } else {
+            format!(" (the same variable as {var} on Windows)")
+        };
+        bail!(
+            "{s}{same} is not stored: it decides which code a program loads when it starts, so under `hush run` a value from an untrusted .env file could run code. Set it in your shell or start script instead. Nothing was stored."
+        );
+    }
     Ok(())
 }
 
@@ -148,6 +172,7 @@ mod tests {
             at in any::<proptest::sample::Index>(),
         ) {
             let good = format!("{head}{tail}");
+            prop_assume!(!LOADER_VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(&good)));
             prop_assert!(check_secret_name(&good).is_ok());
             let mut broken: Vec<char> = good.chars().collect();
             broken.insert(at.index(broken.len() + 1), bad.chars().next().unwrap());
