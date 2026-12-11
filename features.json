@@ -13,8 +13,7 @@
     "command": "hush setup --recover",
     "inputs": ["recovery key typed at a hidden prompt"],
     "outputs": ["key in the OS keychain"],
-    "test": "none",
-    "issue": 16
+    "test": "harness/secret_service.py::recover_restores_a_typed_key"
   },
   {
     "name": "Show the recovery key",
@@ -22,8 +21,7 @@
     "command": "hush recovery-key",
     "inputs": ["key from the OS keychain or HUSH_KEY"],
     "outputs": ["recovery key on stdout"],
-    "test": "none",
-    "issue": 16
+    "test": "harness/secret_service.py::recovery_key_prints_a_key_that_types_back_in"
   },
   {
     "name": "Link a repo to a project",

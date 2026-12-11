@@ -118,7 +118,11 @@ avoids by setting `HUSH_KEY`. With `HUSH_KEY` unset it runs `hush setup`,
 checks with `secret-tool` that the key landed in the Secret Service, reads a
 secret back from later hush processes, refuses `setup --recover` with a
 different key, removes the stored key, and restores it with `setup --recover`
-typed at a pseudo-terminal. It refuses to start when a hush key is already
+typed at a pseudo-terminal. It then prints the key with `hush recovery-key` in a
+pseudo-terminal, removes it again and types the printed key back in. Last, with
+`vault.toml` and the stored key removed, it checks that `setup --recover`
+refuses a key that opens none of the secrets files, storing no key and writing
+no `vault.toml`, and accepts the right one. It refuses to start when a hush key is already
 stored, and removes the key it stored when it ends, so run it only in a
 throwaway session:
 
