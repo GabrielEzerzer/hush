@@ -208,8 +208,11 @@ pub struct SetupOutcome {
 
 pub fn setup(home: &Path, recovered: Option<MasterKey>) -> Result<SetupOutcome> {
     let meta = read_meta(home)?;
-    if meta.is_none() && recovered.is_none() {
-        refuse_orphaned_files(home)?;
+    if meta.is_none() {
+        match &recovered {
+            None => refuse_orphaned_files(home)?,
+            Some(r) => check_recovered_key(home, r)?,
+        }
     }
     let mut new_key = false;
     let key_from_env;
@@ -283,27 +286,57 @@ pub fn setup(home: &Path, recovered: Option<MasterKey>) -> Result<SetupOutcome> 
     })
 }
 
-fn refuse_orphaned_files(home: &Path) -> Result<()> {
+fn secret_files(home: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     let projects = home.join("projects");
     let entries = match fs::read_dir(&projects) {
         Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", projects.display())),
     };
+    let mut out = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
+        let project = entry.file_name().to_string_lossy().into_owned();
         for f in fs::read_dir(entry.path())? {
-            if f?.path().extension().is_some_and(|x| x == "hush") {
-                bail!(
-                    "{} holds encrypted secrets but vault.toml is missing; restore vault.toml from your copy of the vault, or run `hush setup --recover` with your recovery key",
-                    projects.display()
-                );
+            let path = f?.path();
+            if let Some(env) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".hush"))
+            {
+                out.push((project.clone(), env.to_owned(), path));
             }
         }
     }
+    Ok(out)
+}
+
+fn refuse_orphaned_files(home: &Path) -> Result<()> {
+    ensure!(
+        secret_files(home)?.is_empty(),
+        "{} holds encrypted secrets but vault.toml is missing; restore vault.toml from your copy of the vault, or run `hush setup --recover` with your recovery key",
+        home.join("projects").display()
+    );
+    Ok(())
+}
+
+fn check_recovered_key(home: &Path, key: &MasterKey) -> Result<()> {
+    let files = secret_files(home)?;
+    for (project, env, path) in &files {
+        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        if crypto::open(key, &Vault::aad(project, env), &data).is_ok() {
+            return Ok(());
+        }
+    }
+    ensure!(
+        files.is_empty(),
+        "that recovery key opens none of the {} encrypted files in {}; check the key and try again. Nothing was stored",
+        files.len(),
+        home.join("projects").display()
+    );
     Ok(())
 }
 
@@ -344,9 +377,38 @@ pub fn create_project(home: &Path, project: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn lock_project(dir: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .context("opening the project lock")?;
+    lock.lock().context("waiting for the project lock")?;
+    Ok(lock)
+}
+
 pub fn delete_project(home: &Path, project: &str) -> Result<()> {
     let dir = project_dir(home, project)?;
     ensure!(dir.is_dir(), "no project '{project}' in the vault");
+    let mut lock = lock_project(&dir)?;
+    lock.write_all(b"deleted")
+        .and_then(|()| lock.sync_all())
+        .context("marking the project as deleted")?;
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name() == ".lock" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .with_context(|| format!("deleting {}", path.display()))?;
+    }
+    drop(lock);
     fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
 
@@ -433,13 +495,11 @@ impl Vault {
 
     pub fn update<T>(&self, project: &str, env: &str, change: impl FnOnce(&mut Secrets) -> Result<T>) -> Result<T> {
         let (dir, file) = self.paths(project, env)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(".lock"))
-            .context("opening the project lock")?;
-        lock.lock().context("waiting for the project lock")?;
+        let lock = lock_project(&dir)?;
+        ensure!(
+            lock.metadata()?.len() == 0,
+            "project '{project}' is being deleted, or an earlier `hush project delete {project}` did not finish; nothing was written"
+        );
 
         let mut secrets = self.read(project, env)?.unwrap_or_default();
         let out = change(&mut secrets)?;
@@ -567,6 +627,98 @@ mod tests {
         fs::write(project.join("dev.hush"), "x").unwrap();
         let e = refuse_orphaned_files(home.path()).unwrap_err().to_string();
         assert!(e.contains("vault.toml") && e.contains("--recover"), "{e}");
+    }
+
+    #[test]
+    fn a_recovery_key_must_open_the_existing_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let key = crypto::new_key();
+        check_recovered_key(home.path(), &key).unwrap();
+        fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .unwrap();
+        fs::write(home.path().join("projects").join("demo").join("prod.hush"), "damaged").unwrap();
+        let e = check_recovered_key(home.path(), &key).unwrap_err().to_string();
+        assert!(e.contains("opens none of the 2 encrypted files"), "{e}");
+        check_recovered_key(home.path(), &vault.key).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_project_waits_for_its_lock_and_turns_later_writers_away() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(dir.join(".lock")).unwrap();
+        writer.lock().unwrap();
+        let deleting = std::thread::spawn({
+            let home = home.path().to_path_buf();
+            move || delete_project(&home, "demo")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !deleting.is_finished() && dir.join("dev.hush").exists(),
+            "delete did not wait for the project lock"
+        );
+        writer.unlock().unwrap();
+        deleting.join().unwrap().unwrap();
+        assert!(!dir.exists());
+        writer.lock().unwrap();
+        assert!(
+            writer.metadata().unwrap().len() > 0,
+            "a waiting writer cannot tell the project is gone"
+        );
+        drop(writer);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".lock"), "deleted").unwrap();
+        let e = vault.update("demo", "dev", |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "a writer touched a deleted project"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_delete_that_fails_partway_keeps_turning_writers_away() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("dev.hush"))
+            .unwrap();
+        assert!(delete_project(home.path(), "demo").is_err());
+        drop(held);
+        let before = fs::read(dir.join("dev.hush")).unwrap();
+        let e = vault.update("demo", "dev", |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(fs::read(dir.join("dev.hush")).unwrap(), before);
+        delete_project(home.path(), "demo").unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
