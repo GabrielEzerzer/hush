@@ -693,7 +693,7 @@ mod tests {
 
         #[test]
         fn a_file_the_scanner_passes_never_expands_a_dollar(
-            values in proptest::collection::vec("[A'\\\\\"$# \u{a0}\n]{0,12}", 1..6),
+            values in proptest::collection::vec("[A'\\\\\"$# \t\r{}\u{a0}\n]{0,12}", 1..6),
         ) {
             let text: String = values.iter().map(|v| format!("A={v}\n")).collect();
             let Ok(entries) = dotenv_entries(std::path::Path::new("x.env"), &text) else {
