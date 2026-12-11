@@ -1,5 +1,5 @@
 # Stores, reuses, shows and recovers the vault key through a real Secret Service and terminal, with HUSH_KEY unset.
-# Run it in a throwaway D-Bus session with an unlocked keyring; it refuses to start if a hush key is already stored.
+# It re-runs itself in a private D-Bus session with a throwaway GNOME Keyring in fresh data folders, never the login one.
 
 import os
 from pathlib import Path
@@ -7,12 +7,17 @@ import pty
 import re
 import secrets
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 ITEM = ["service", "hush", "username", "vault-key"]
+PARENT_BUS = "HUSH_SECRET_SERVICE_PARENT_BUS"
+PREFIX = "hush-secret-service-"
+START_KEYRING = ("printf throwaway | gnome-keyring-daemon --daemonize --unlock --components=secrets > /dev/null"
+                 " && exec \"$0\" \"$@\"")
 
 
 def fail(message, output=""):
@@ -58,10 +63,34 @@ def in_terminal(binary, env, args, typed=None):
     return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
 
 
+def isolate():
+    if PARENT_BUS in os.environ:
+        bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        data = Path(os.environ.get("XDG_DATA_HOME", "/"))
+        if not bus or bus == os.environ[PARENT_BUS] or data.name != "data" or not data.parent.name.startswith(PREFIX):
+            fail("not in the private D-Bus session and keyring this script starts; refusing to touch a keyring")
+        return
+    if shutil.which("dbus-run-session") is None or shutil.which("gnome-keyring-daemon") is None:
+        fail("needs dbus-run-session and gnome-keyring-daemon to start a private keyring")
+    temp = Path(tempfile.mkdtemp(prefix=PREFIX))
+    try:
+        env = {k: v for k, v in os.environ.items() if k != "GNOME_KEYRING_CONTROL"}
+        env[PARENT_BUS] = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        for name in ("data", "config", "cache", "runtime"):
+            (temp / name).mkdir(mode=0o700)
+            env["XDG_" + name.upper() + ("_DIR" if name == "runtime" else "_HOME")] = str(temp / name)
+        code = subprocess.run(["dbus-run-session", "--", "sh", "-c", START_KEYRING,
+                               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], env=env).returncode
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+    sys.exit(code)
+
+
 def main():
+    isolate()
     binary = Path(sys.argv[1]).resolve()
     if stored_key() is not None:
-        fail("a hush key is already in this Secret Service; run this only in a throwaway D-Bus session")
+        fail("a hush key is already in the private keyring this script started")
     with tempfile.TemporaryDirectory(prefix="hush-secret-service-") as temp:
         env = {k: v for k, v in os.environ.items()
                if k not in {"HUSH_KEY", "HUSH_PROJECT", "HUSH_ENV", "CLAUDECODE"}}

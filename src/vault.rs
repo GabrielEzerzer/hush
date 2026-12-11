@@ -294,6 +294,19 @@ pub fn delete_project(home: &Path, project: &str) -> Result<()> {
     lock.write_all(b"deleted")
         .and_then(|()| lock.sync_all())
         .context("marking the project as deleted")?;
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name() == ".lock" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .with_context(|| format!("deleting {}", path.display()))?;
+    }
     drop(lock);
     fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
@@ -495,6 +508,35 @@ mod tests {
             1,
             "a writer touched a deleted project"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_delete_that_fails_partway_keeps_turning_writers_away() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("dev.hush"))
+            .unwrap();
+        assert!(delete_project(home.path(), "demo").is_err());
+        drop(held);
+        let before = fs::read(dir.join("dev.hush")).unwrap();
+        let e = vault.update("demo", "dev", |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(fs::read(dir.join("dev.hush")).unwrap(), before);
+        delete_project(home.path(), "demo").unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
