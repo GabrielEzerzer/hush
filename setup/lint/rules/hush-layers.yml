@@ -39,6 +39,15 @@ rule:
                 - kind: use_declaration
                 - kind: scoped_identifier
                 - kind: scoped_type_identifier
+    - kind: identifier
+      regex: '^(?:fs|io|net|process|env|thread|os)$'
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^::$'
+        follows:
+          kind: identifier
+          regex: '^std$'
     - matches: hush-path-segment
       regex: '^(?:dirs|keyring|which|tempfile|rpassword|anstream|ctrlc|dotenvy)$'
 ---
@@ -92,6 +101,15 @@ rule:
           has:
             field: path
             matches: hush-crate-root
+    - kind: identifier
+      not:
+        regex: '^(?:crypto|names)$'
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^::$'
+        follows:
+          matches: hush-crate-root
 ---
 id: hush-run-imports-only-vault
 language: Rust
@@ -131,6 +149,15 @@ rule:
           has:
             field: path
             matches: hush-crate-root
+    - kind: identifier
+      not:
+        regex: '^vault$'
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^::$'
+        follows:
+          matches: hush-crate-root
 ---
 id: hush-only-crypto-touches-the-cipher
 language: Rust
@@ -194,6 +221,16 @@ rule:
                 - precedes:
                     kind: token_tree
                     regex: '^\('
+        - all:
+            - not:
+                follows:
+                  regex: '^\.$'
+            - inside:
+                kind: source_file
+                stopBy: end
+                has:
+                  stopBy: end
+                  matches: hush-std-io-glob
     - matches: hush-path-segment
       regex: '^(?:anstream|rpassword)$'
 ---

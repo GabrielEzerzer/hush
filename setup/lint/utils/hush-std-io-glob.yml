@@ -1,0 +1,34 @@
+id: hush-std-io-glob
+language: Rust
+rule:
+  kind: use_wildcard
+  any:
+    - regex: '^(?:::\s*)?std\s*::\s*io\s*::\s*\*$'
+    - regex: '^io\s*::\s*\*$'
+      inside:
+        kind: use_list
+        inside:
+          kind: scoped_use_list
+          has:
+            field: path
+            regex: '^(?:::\s*)?std$'
+    - regex: '^\*$'
+      inside:
+        kind: use_list
+        inside:
+          kind: scoped_use_list
+          any:
+            - has:
+                field: path
+                regex: '^(?:::\s*)?std\s*::\s*io$'
+            - all:
+                - has:
+                    field: path
+                    regex: '^io$'
+                - inside:
+                    kind: use_list
+                    inside:
+                      kind: scoped_use_list
+                      has:
+                        field: path
+                        regex: '^(?:::\s*)?std$'

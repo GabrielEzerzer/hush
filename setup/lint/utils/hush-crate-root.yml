@@ -41,3 +41,10 @@ rule:
             inside:
               kind: mod_item
               stopBy: end
+    - kind: super
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^::$'
+        follows:
+          kind: super
