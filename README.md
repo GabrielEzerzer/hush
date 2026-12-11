@@ -99,6 +99,8 @@ To pipe a value in, for example from a script: `printf '%s' "$VALUE" | hush set 
 
 Secret names that differ only in case, such as `db_url` and `DB_URL`, are refused in one environment, because Windows treats them as one variable.
 
+`hush set` and `hush import` refuse names that decide which code a program loads when it starts: `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `BASH_ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT`, `COMSPEC`, and every name starting with `npm_config_`, which npm reads as its settings. Case does not matter. A dotenv library reads its file after the program has started, so these lines do little there, but `hush run` sets them before the program starts, where a value from an untrusted `.env` file could run code. Set them in your shell or start script instead. The list is not complete; see the last item under [What hush does not protect against](#what-hush-does-not-protect-against).
+
 `hush import` refuses a file that holds a `$` outside single quotes, unless it is escaped as `\$` or sits in a comment. Dotenv parsers replace `$NAME` and `${NAME}` with variables from the environment, so such a file could copy `HUSH_KEY` or a shell token into a stored value. As a second safeguard, `hush import` empties its own environment before it parses the file, so a `$` the check misses has nothing to copy. The error names the line; single-quote the value or escape the `$`, then import again. Nothing is written until the whole file passes. Parse errors name the file and line but never show the line's content, since it may hold a value. A UTF-8 byte order mark at the start of the file, which some Windows editors add, is ignored.
 
 ## Environments
@@ -119,6 +121,7 @@ Each project has as many environments as you need. `dev` is the default. Give pr
 - The app itself. Once `hush run` starts a program, that program has the values in its environment and can print or log them, as it could with a `.env` file.
 - Anyone who reads the output of `hush get` or `hush export`.
 - Rollback or deletion of a file. Each environment file is checked on its own, so restoring an older copy of an environment file, or deleting it, is not detected. An older copy decrypts and its old values are used.
+- Every startup variable. The refused list above covers common loaders, not every runtime's variables, such as `RUBYOPT`, `PERL5OPT`, `DOTNET_STARTUP_HOOKS` or `PYTHONPATH`, so review a `.env` file from someone else before importing it. A name stored before hush began refusing it still reaches `hush run`; remove it with `hush rm` ([#31](https://github.com/GabrielEzerzer/hush/issues/31)).
 
 ## Rules for AI agents
 

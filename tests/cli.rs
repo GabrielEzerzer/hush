@@ -651,6 +651,9 @@ fn import_refuses_unescaped_dollar_and_writes_nothing() {
         ("A=$HUSH_KEY\n", 1),
         ("A=\"multi\nline $HUSH_KEY\"\n", 2),
         ("A='ok $1'\nB=\"\\\\$HUSH_KEY\"\n", 2),
+        ("A=1\nB='\\'\u{a0}#${HUSH_KEY}'\\'\n", 2),
+        ("A='\\' #'\nB=$HUSH_KEY\n", 2),
+        ("A=x\u{a0}\u{a0}#${HUSH_KEY}\n", 1),
     ] {
         fs::write(&src, body).unwrap();
         let r = env
@@ -661,10 +664,15 @@ fn import_refuses_unescaped_dollar_and_writes_nothing() {
         assert!(!r.stderr().contains("8899aabb"), "{}", r.stderr());
         assert!(!env.file("demo", "dev").exists(), "{body:?} wrote the vault");
     }
-    fs::write(&src, "# costs $5\nA=1 # see $HOME\n").unwrap();
+    fs::write(
+        &src,
+        "# costs $5\nA=1 # see $HOME\nB=2  # two spaces, $HOME\nC='\\' # $HOME'\n",
+    )
+    .unwrap();
     env.hush(&["import", src.to_str().unwrap()])
         .ok()
-        .stderr_has("Imported 1 secret into");
+        .stderr_has("Imported 3 secrets into");
+    assert_eq!(env.get(&["C"]), "\\");
 }
 
 #[test]
@@ -707,6 +715,55 @@ fn names_that_differ_only_in_case_are_refused() {
         .stderr_has("Updated db_url");
     assert_eq!(env.get(&["db_url"]), "three");
     env.set(&["-e", "test", "DB_URL"], "four");
+}
+
+#[test]
+fn names_that_change_how_a_program_starts_are_refused() {
+    let env = Env::with_project("demo");
+    for (name, canonical) in [
+        ("NODE_OPTIONS", "NODE_OPTIONS"),
+        ("node_options", "NODE_OPTIONS"),
+        ("PathExt", "PATHEXT"),
+        ("COMSPEC", "COMSPEC"),
+        ("LD_PRELOAD", "LD_PRELOAD"),
+        ("DYLD_INSERT_LIBRARIES", "DYLD_INSERT_LIBRARIES"),
+        ("Path", "PATH"),
+        ("JDK_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"),
+        ("_java_options", "_JAVA_OPTIONS"),
+        ("npm_config_node_options", "npm_config_node_options"),
+        ("NPM_CONFIG_SCRIPT_SHELL", "NPM_CONFIG_SCRIPT_SHELL"),
+        ("Npm_Config_Script_Shell", "Npm_Config_Script_Shell"),
+    ] {
+        let r = env
+            .hush_in(&["set", name], "--require ./x.js\n")
+            .fails()
+            .stderr_has(name)
+            .stderr_has("is not stored")
+            .stderr_has("hush run");
+        if name != canonical {
+            r.stderr_has(&format!("the same variable as {canonical} on Windows"));
+        }
+    }
+    assert!(!env.file("demo", "dev").exists());
+
+    let src = env.repo.path().join(".env");
+    fs::write(&src, "GOOD=1\nnode_options=\"--require ./x.js\"\n").unwrap();
+    let r = env
+        .hush(&["import", src.to_str().unwrap()])
+        .fails()
+        .stderr_has("node_options (the same variable as NODE_OPTIONS on Windows) is not stored");
+    assert!(!r.stderr().contains("x.js"), "{}", r.stderr());
+    assert!(!env.file("demo", "dev").exists());
+
+    fs::write(&src, "GOOD=1\nNPM_CONFIG_NODE_OPTIONS=\"--require ./x.js\"\n").unwrap();
+    env.hush(&["import", src.to_str().unwrap()])
+        .fails()
+        .stderr_has("NPM_CONFIG_NODE_OPTIONS is not stored: npm reads every npm_config_ variable");
+    assert!(!env.file("demo", "dev").exists());
+
+    env.set(&["NODE_ENV"], "development");
+    env.set(&["NPM_TOKEN"], "token");
+    env.set(&["PATH_PREFIX"], "/api");
 }
 
 #[test]
@@ -879,23 +936,6 @@ fn property_export_then_import_round_trips_any_values() {
             Ok(())
         })
         .unwrap();
-}
-
-#[test]
-fn import_never_copies_the_environment_into_a_value() {
-    let env = Env::with_project("demo");
-    let src = env.repo.path().join(".env");
-    fs::write(&src, "A='\\'\u{a0}#${HUSH_KEY}${HUSHTTOKEN}'\\'\n").unwrap();
-    let mut c = env.cmd(KEY_A);
-    c.env("HUSHTTOKEN", "shell-token-5e2a");
-    env.run_with(c, &["import", src.to_str().unwrap()], None).ok();
-    let got = env.json("dev");
-    let value = &got["A"];
-    assert!(
-        !value.contains("8899aabb") && !value.contains("shell-token-5e2a"),
-        "the environment reached a stored value through a line the '$' scanner passes (issue #4)"
-    );
-    assert_eq!(value, "\\\u{a0}#\\");
 }
 
 #[test]
