@@ -1,5 +1,5 @@
 # Stores, reuses, shows and recovers the vault key through a real Secret Service and terminal, with HUSH_KEY unset.
-# It re-runs itself in a private D-Bus session with a throwaway GNOME Keyring in fresh data folders, never the login one.
+# Re-runs itself in a private D-Bus session with a throwaway GNOME Keyring in fresh folders, never the login keyring.
 
 import os
 from pathlib import Path
