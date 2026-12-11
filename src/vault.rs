@@ -32,6 +32,19 @@ impl SecretBuf {
     pub fn into_inner(self) -> Zeroizing<Vec<u8>> {
         self.0
     }
+
+    pub fn read_from(mut reader: impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
+        let mut out = SecretBuf::default();
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+        loop {
+            match reader.read(&mut chunk[..]) {
+                Ok(0) => return Ok(out.into_inner()),
+                Ok(n) => out.write_all(&chunk[..n])?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 impl Write for SecretBuf {
@@ -445,6 +458,88 @@ impl Vault {
 }
 
 #[cfg(test)]
+pub(crate) mod freed_memory {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const MARKER: &str = "qx7-secret-marker-9f3b";
+    static FREED_WITH_MARKER: AtomicUsize = AtomicUsize::new(0);
+
+    struct ScanOnFree;
+
+    unsafe impl GlobalAlloc for ScanOnFree {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+            if block.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
+                FREED_WITH_MARKER.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: ScanOnFree = ScanOnFree;
+
+    pub(crate) fn freed_with_marker() -> usize {
+        FREED_WITH_MARKER.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn secret(repeats: usize, tail: &str) -> Zeroizing<String> {
+        let mut s = Zeroizing::new(String::with_capacity(repeats * MARKER.len() + tail.len()));
+        for _ in 0..repeats {
+            s.push_str(MARKER);
+        }
+        s.push_str(tail);
+        s
+    }
+
+    struct SmallReads<'a>(&'a [u8]);
+
+    impl io::Read for SmallReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = out.len().min(100).min(self.0.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn no_freed_block_still_holds_a_secret_value() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| {
+                s.insert("PLAIN".into(), secret(20, ""));
+                s.insert("ESCAPED".into(), secret(1, "\n\"$\\\u{1}/é😀"));
+                Ok(())
+            })
+            .unwrap();
+        let secrets = vault.read("demo", "dev").unwrap().unwrap();
+        assert_eq!(secrets["ESCAPED"].as_str(), secret(1, "\n\"$\\\u{1}/é😀").as_str());
+        drop(to_json(&secrets, true).unwrap());
+        drop(secrets);
+
+        let input = secret(400, "");
+        let read = SecretBuf::read_from(SmallReads(input.as_bytes())).unwrap();
+        assert_eq!(&read[..], input.as_bytes());
+        drop(read);
+        drop(input);
+
+        assert_eq!(freed_with_marker(), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -508,84 +603,6 @@ mod tests {
             keychain::failed(keyring::Error::BadEncoding(vec![0xff]), "reading the hush key")
         );
         assert!(message.starts_with("reading the hush key: "), "{message}");
-    }
-
-    mod freed_memory {
-        use super::*;
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        const MARKER: &str = "qx7-secret-marker-9f3b";
-        static FREED_WITH_MARKER: AtomicUsize = AtomicUsize::new(0);
-
-        struct ScanOnFree;
-
-        unsafe impl GlobalAlloc for ScanOnFree {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                unsafe { System.alloc_zeroed(layout) }
-            }
-
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
-                if block.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
-                    FREED_WITH_MARKER.fetch_add(1, Ordering::SeqCst);
-                }
-                unsafe { System.dealloc(ptr, layout) }
-            }
-        }
-
-        #[global_allocator]
-        static ALLOC: ScanOnFree = ScanOnFree;
-
-        fn secret(repeats: usize, tail: &str) -> Zeroizing<String> {
-            let mut s = Zeroizing::new(String::with_capacity(repeats * MARKER.len() + tail.len()));
-            for _ in 0..repeats {
-                s.push_str(MARKER);
-            }
-            s.push_str(tail);
-            s
-        }
-
-        struct SmallReads<'a>(&'a [u8]);
-
-        impl io::Read for SmallReads<'_> {
-            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-                let n = out.len().min(100).min(self.0.len());
-                out[..n].copy_from_slice(&self.0[..n]);
-                self.0 = &self.0[n..];
-                Ok(n)
-            }
-        }
-
-        #[test]
-        fn no_freed_block_still_holds_a_secret_value() {
-            let home = tempfile::tempdir().unwrap();
-            fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
-            let vault = Vault {
-                home: home.path().to_path_buf(),
-                key: crypto::new_key(),
-            };
-            vault
-                .update("demo", "dev", |s| {
-                    s.insert("PLAIN".into(), secret(20, ""));
-                    s.insert("ESCAPED".into(), secret(1, "\n\"$\\\u{1}/é😀"));
-                    Ok(())
-                })
-                .unwrap();
-            let secrets = vault.read("demo", "dev").unwrap().unwrap();
-            assert_eq!(secrets["ESCAPED"].as_str(), secret(1, "\n\"$\\\u{1}/é😀").as_str());
-            drop(to_json(&secrets, true).unwrap());
-            drop(crate::dotenv_line("ESCAPED", &secrets["ESCAPED"]));
-            drop(secrets);
-
-            let input = secret(400, "");
-            let mut buf = SecretBuf::default();
-            io::copy(&mut SmallReads(input.as_bytes()), &mut buf).unwrap();
-            assert_eq!(&buf.into_inner()[..], input.as_bytes());
-            drop(input);
-
-            assert_eq!(FREED_WITH_MARKER.load(Ordering::SeqCst), 0);
-        }
     }
 
     #[test]

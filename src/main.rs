@@ -446,9 +446,7 @@ fn read_value(name: &str) -> Result<Zeroizing<String>> {
         ensure!(!value.is_empty(), "no value entered; nothing stored");
         return Ok(value);
     }
-    let mut buf = SecretBuf::default();
-    io::copy(&mut io::stdin(), &mut buf).context("reading the value from stdin")?;
-    let buf = buf.into_inner();
+    let buf = SecretBuf::read_from(io::stdin().lock()).context("reading the value from stdin")?;
     let text = std::str::from_utf8(&buf).context("the value must be UTF-8 text")?;
     let text = text
         .strip_suffix('\n')
@@ -599,6 +597,14 @@ mod tests {
         assert!(!shows_recovery_key(true, true), "printed into an agent's shell");
         assert!(!shows_recovery_key(false, false));
         assert!(!shows_recovery_key(false, true));
+    }
+
+    #[test]
+    fn a_dotenv_line_leaves_no_freed_copy_of_its_value() {
+        let value = vault::freed_memory::secret(1, "\n\"$\\\n\"$\\");
+        drop(dotenv_line("NAME", &value));
+        drop(value);
+        assert_eq!(vault::freed_memory::freed_with_marker(), 0);
     }
 
     use proptest::prelude::*;
