@@ -35,7 +35,7 @@ impl SecretBuf {
 
     pub fn read_from(mut reader: impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
         let mut out = SecretBuf::default();
-        let mut chunk = Zeroizing::new([0u8; 8192]);
+        let mut chunk = Zeroizing::new(vec![0u8; 64 * 1024]);
         loop {
             match reader.read(&mut chunk[..]) {
                 Ok(0) => return Ok(out.into_inner()),
