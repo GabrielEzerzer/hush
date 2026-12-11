@@ -118,13 +118,24 @@ avoids by setting `HUSH_KEY`. With `HUSH_KEY` unset it runs `hush setup`,
 checks with `secret-tool` that the key landed in the Secret Service, reads a
 secret back from later hush processes, refuses `setup --recover` with a
 different key, removes the stored key, and restores it with `setup --recover`
-typed at a pseudo-terminal. It refuses to start when a hush key is already
-stored, and removes the key it stored when it ends, so run it only in a
-throwaway session:
+typed at a pseudo-terminal. It then prints the key with `hush recovery-key` in a
+pseudo-terminal, removes it again and types the printed key back in. Last, with
+`vault.toml` and the stored key removed, it checks that `setup --recover`
+refuses a key that opens none of the secrets files, storing no key and writing
+no `vault.toml`, and accepts the right one.
+
+It never uses the D-Bus session or keyring it starts in. It re-runs itself
+under its own `dbus-run-session` with a throwaway GNOME Keyring, unlocked with a
+fixed password, whose data, config, cache and runtime folders are fresh
+temporary folders, so it cannot reach a login keyring even when run by hand on
+a desktop. It refuses to start outside that session, refuses to continue if a
+hush key is already in the throwaway keyring, and removes the key and folders
+when it ends:
 
 ```sh
-dbus-run-session -- sh -c 'printf throwaway | gnome-keyring-daemon --daemonize --unlock --components=secrets > /dev/null && python3 harness/secret_service.py target/debug/hush'
+python3 harness/secret_service.py target/debug/hush
 ```
 
 It needs `dbus-run-session`, `gnome-keyring-daemon` and `secret-tool`
 (Debian and Ubuntu packages `dbus`, `gnome-keyring` and `libsecret-tools`).
+CI runs it inside a session of its own as well; the nested session is separate.

@@ -50,6 +50,12 @@ class Layers(unittest.TestCase):
                            ("src/style.rs", "use std::{fmt::{Write}, io::*};\n")]:
             self.check(rule, {name: text}, {})
         self.check(rule, {}, {"src/crypto.rs": "use std::{collections::*, fmt};\nuse std::{fmt::{self, Write as io}};\n"})
+        self.check(rule, {
+            "src/names.rs": "fn f() -> String { format!(\"{:?}\", std::env::var(\"X\")) }\n",
+            "src/crypto.rs": "fn f() { let _ = vec![::std::fs::read(\"x\"), tempfile::tempdir()]; }\n",
+        }, {
+            "src/names.rs": "fn f() -> String { format!(\"std::env::var {:?}\", env) }\n",
+        })
 
     def test_leaf_modules_import_nothing_from_the_crate(self):
         self.check("hush-leaf-modules-import-nothing-from-the-crate", {
@@ -67,6 +73,12 @@ class Layers(unittest.TestCase):
             "src/crypto.rs": "mod tests { use super::*; }\n",
             "src/config.rs": "pub(super) fn f() {}\n",
             "src/names.rs": "extern crate core;\n",
+        })
+        self.check("hush-leaf-modules-import-nothing-from-the-crate", {
+            "src/crypto.rs": "fn f() -> String { format!(\"{:?}\", crate::names::is_prod) }\n",
+            "src/names.rs": "mod tests { fn f() { assert!(super::super::vault::home().is_ok()); } }\n",
+        }, {
+            "src/crypto.rs": "mod tests { fn f() { assert!(super::seal().is_ok()); } }\n",
         })
 
     def test_vault_imports_only_crypto_and_names(self):
@@ -91,6 +103,14 @@ class Layers(unittest.TestCase):
         for text in ["use super::crypto::{self, MasterKey};\n", "mod tests { use super::*; }\n",
                      "mod keychain { use super::*; fn f() -> crate::crypto::MasterKey { todo!() } }\n"]:
             self.check("hush-vault-imports-only-crypto-and-names", {}, {"src/vault.rs": text})
+        for text in ["fn f() -> String { format!(\"{:?}\", crate::run::run) }\n",
+                     "fn f() { assert!(super::config::load().is_ok()); }\n",
+                     "mod keychain { fn f() { assert!(super::super::style::paint()); } }\n",
+                     "mod keychain { fn f() { assert!(self::super::super::run::run()); } }\n"]:
+            self.check("hush-vault-imports-only-crypto-and-names", {"src/vault.rs": text}, {})
+        for text in ["fn f() -> String { format!(\"crate::run {:?}\", crate::crypto::seal) }\n",
+                     "mod keychain { fn f() { assert!(super::run::ok()); assert!(self::super::names::ok()); } }\n"]:
+            self.check("hush-vault-imports-only-crypto-and-names", {}, {"src/vault.rs": text})
 
     def test_run_imports_only_vault(self):
         self.check("hush-run-imports-only-vault", {
@@ -103,6 +123,11 @@ class Layers(unittest.TestCase):
             self.check("hush-run-imports-only-vault", {"src/run.rs": text}, {})
         for text in ["use super::vault::Secrets;\n", "use crate::{self, vault as v};\n"]:
             self.check("hush-run-imports-only-vault", {}, {"src/run.rs": text})
+        self.check("hush-run-imports-only-vault", {
+            "src/run.rs": "fn f() -> String { format!(\"{:?}\", crate::crypto::new_key()) }\n",
+        }, {
+            "src/run.rs": "fn f() -> String { format!(\"{:?}\", crate::vault::Secrets::default()) }\n",
+        })
 
     def test_only_crypto_touches_the_cipher(self):
         self.check("hush-only-crypto-touches-the-cipher", {
@@ -113,6 +138,11 @@ class Layers(unittest.TestCase):
         })
         for text in ["use sha2::*;\n", "use chacha20poly1305 as c;\n", "extern crate sha2 as s;\n", "use {rand};\n"]:
             self.check("hush-only-crypto-touches-the-cipher", {"src/main.rs": text}, {})
+        self.check("hush-only-crypto-touches-the-cipher", {
+            "src/main.rs": "fn f() { let _ = vec![sha2::Sha256::new()]; }\n",
+        }, {
+            "src/main.rs": "fn f() { println!(\"sha2::Sha256 {}\", rand); }\n",
+        })
 
     def test_only_vault_touches_the_keychain(self):
         self.check("hush-only-vault-touches-the-keychain", {
@@ -122,6 +152,9 @@ class Layers(unittest.TestCase):
         })
         for text in ["use keyring::*;\n", "use keyring as k;\n", "use dirs::*;\n"]:
             self.check("hush-only-vault-touches-the-keychain", {"src/main.rs": text}, {})
+        self.check("hush-only-vault-touches-the-keychain", {
+            "src/main.rs": "fn f() { println!(\"{:?}\", dirs::data_dir()); }\n",
+        }, {})
 
     def test_only_main_talks_to_the_user(self):
         self.check("hush-only-main-talks-to-the-user", {
@@ -159,6 +192,17 @@ class Layers(unittest.TestCase):
                      "{ let Output { status, stderr, .. } = out; "
                      "anyhow::ensure!(status.success(), \"git failed: {}\", String::from_utf8_lossy(&stderr)); Ok(()) }\n"]:
             self.check("hush-only-main-talks-to-the-user", {}, {"src/config.rs": text})
+        for name, text in [("src/vault.rs", "use std::io::*;\nfn f() { let s = stdout; s().flush().unwrap(); }\n"),
+                           ("src/run.rs", "use std::io::*;\nfn f(o: &mut Option<Stdout>) { o.get_or_insert_with(stdout); }\n"),
+                           ("src/config.rs", "use std::{io::*};\nfn f() -> fn() -> Stdin { stdin }\n"),
+                           ("src/vault.rs", "use ::std::io::{self, Write, *};\nfn f() { let s = stderr; }\n"),
+                           ("src/run.rs", "use std::{fmt, io::{Write, *}};\nfn f() { let s = stdout; }\n")]:
+            self.check("hush-only-main-talks-to-the-user", {name: text}, {})
+        self.check("hush-only-main-talks-to-the-user", {}, {
+            "src/config.rs": "use std::io::prelude::*;\nfn f(stdout: u8) -> u8 { stdout }\n",
+            "src/run.rs": "use std::{fmt::*, io};\nfn f(stderr: u8) -> u8 { stderr }\n",
+            "src/vault.rs": "use std::io::*;\nfn f(out: std::process::Output) { anyhow::bail!(\"{:?}\", out.stdout); }\n",
+        })
 
     def test_clap_stays_in_the_cli(self):
         self.check("hush-clap-stays-in-the-cli", {
@@ -168,6 +212,9 @@ class Layers(unittest.TestCase):
             "src/main.rs": "use clap::Parser;\n",
             "src/style.rs": "pub fn clap() -> clap::builder::Styles { clap::builder::Styles::styled() }\n",
         })
+        self.check("hush-clap-stays-in-the-cli", {
+            "src/vault.rs": "fn f() -> String { format!(\"{:?}\", clap::Command::new(\"x\")) }\n",
+        }, {})
 
     def test_harness_evals_stay_independent(self):
         self.check("hush-harness-evals-stay-independent", {

@@ -11,3 +11,10 @@ rule:
     - inside:
         kind: use_declaration
         stopBy: end
+    - inside:
+        kind: token_tree
+      any:
+        - follows:
+            regex: '^::$'
+        - precedes:
+            regex: '^::$'

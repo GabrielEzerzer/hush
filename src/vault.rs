@@ -3,18 +3,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, MasterKey};
 use crate::names::check_path_name;
 
-pub type Secrets = BTreeMap<String, String>;
+pub type Secrets = BTreeMap<String, Zeroizing<String>>;
 
 const FORMAT: u32 = 1;
 
@@ -22,6 +23,106 @@ const FORMAT: u32 = 1;
 struct Meta {
     version: u32,
     key_id: String,
+}
+
+#[derive(Default)]
+pub struct SecretBuf(Zeroizing<Vec<u8>>);
+
+impl SecretBuf {
+    pub fn into_inner(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
+
+    pub fn read_from(mut reader: impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
+        let mut out = SecretBuf::default();
+        let mut chunk = Zeroizing::new(vec![0u8; 64 * 1024]);
+        loop {
+            match reader.read(&mut chunk[..]) {
+                Ok(0) => return Ok(out.into_inner()),
+                Ok(n) => out.write_all(&chunk[..n])?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Write for SecretBuf {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity()).max(64)));
+            bigger.extend_from_slice(&self.0);
+            self.0 = bigger;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn to_json(secrets: &Secrets, pretty: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let view: BTreeMap<&str, &str> = secrets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut out = SecretBuf::default();
+    if pretty {
+        serde_json::to_writer_pretty(&mut out, &view)?;
+    } else {
+        serde_json::to_writer(&mut out, &view)?;
+    }
+    Ok(out.into_inner())
+}
+
+fn from_json(plain: &[u8]) -> Option<Secrets> {
+    let raw: BTreeMap<String, &RawValue> = serde_json::from_slice(plain).ok()?;
+    raw.into_iter()
+        .map(|(name, value)| Some((name, json_string(value.get())?)))
+        .collect()
+}
+
+fn json_string(raw: &str) -> Option<Zeroizing<String>> {
+    let body = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = Zeroizing::new(String::with_capacity(body.len()));
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => {
+                let high = hex4(&mut chars)?;
+                if (0xD800..0xDC00).contains(&high) {
+                    if (chars.next()?, chars.next()?) != ('\\', 'u') {
+                        return None;
+                    }
+                    let low = hex4(&mut chars)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))?
+                } else {
+                    char::from_u32(high)?
+                }
+            }
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn hex4(chars: &mut std::str::Chars) -> Option<u32> {
+    (0..4).try_fold(0, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?))
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -107,8 +208,11 @@ pub struct SetupOutcome {
 
 pub fn setup(home: &Path, recovered: Option<MasterKey>) -> Result<SetupOutcome> {
     let meta = read_meta(home)?;
-    if meta.is_none() && recovered.is_none() {
-        refuse_orphaned_files(home)?;
+    if meta.is_none() {
+        match &recovered {
+            None => refuse_orphaned_files(home)?,
+            Some(r) => check_recovered_key(home, r)?,
+        }
     }
     let mut new_key = false;
     let key_from_env;
@@ -182,27 +286,57 @@ pub fn setup(home: &Path, recovered: Option<MasterKey>) -> Result<SetupOutcome> 
     })
 }
 
-fn refuse_orphaned_files(home: &Path) -> Result<()> {
+fn secret_files(home: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     let projects = home.join("projects");
     let entries = match fs::read_dir(&projects) {
         Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", projects.display())),
     };
+    let mut out = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
+        let project = entry.file_name().to_string_lossy().into_owned();
         for f in fs::read_dir(entry.path())? {
-            if f?.path().extension().is_some_and(|x| x == "hush") {
-                bail!(
-                    "{} holds encrypted secrets but vault.toml is missing; restore vault.toml from your copy of the vault, or run `hush setup --recover` with your recovery key",
-                    projects.display()
-                );
+            let path = f?.path();
+            if let Some(env) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".hush"))
+            {
+                out.push((project.clone(), env.to_owned(), path));
             }
         }
     }
+    Ok(out)
+}
+
+fn refuse_orphaned_files(home: &Path) -> Result<()> {
+    ensure!(
+        secret_files(home)?.is_empty(),
+        "{} holds encrypted secrets but vault.toml is missing; restore vault.toml from your copy of the vault, or run `hush setup --recover` with your recovery key",
+        home.join("projects").display()
+    );
+    Ok(())
+}
+
+fn check_recovered_key(home: &Path, key: &MasterKey) -> Result<()> {
+    let files = secret_files(home)?;
+    for (project, env, path) in &files {
+        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        if crypto::open(key, &Vault::aad(project, env), &data).is_ok() {
+            return Ok(());
+        }
+    }
+    ensure!(
+        files.is_empty(),
+        "that recovery key opens none of the {} encrypted files in {}; check the key and try again. Nothing was stored",
+        files.len(),
+        home.join("projects").display()
+    );
     Ok(())
 }
 
@@ -243,9 +377,38 @@ pub fn create_project(home: &Path, project: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn lock_project(dir: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .context("opening the project lock")?;
+    lock.lock().context("waiting for the project lock")?;
+    Ok(lock)
+}
+
 pub fn delete_project(home: &Path, project: &str) -> Result<()> {
     let dir = project_dir(home, project)?;
     ensure!(dir.is_dir(), "no project '{project}' in the vault");
+    let mut lock = lock_project(&dir)?;
+    lock.write_all(b"deleted")
+        .and_then(|()| lock.sync_all())
+        .context("marking the project as deleted")?;
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name() == ".lock" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .with_context(|| format!("deleting {}", path.display()))?;
+    }
+    drop(lock);
     fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
 }
 
@@ -326,24 +489,21 @@ impl Vault {
         };
         let plain = crypto::open(&self.key, &Self::aad(project, env), &data)
             .with_context(|| format!("reading {}", file.display()))?;
-        let secrets =
-            serde_json::from_slice(&plain).map_err(|_| anyhow::anyhow!("{} holds invalid data", file.display()))?;
+        let secrets = from_json(&plain).with_context(|| format!("{} holds invalid data", file.display()))?;
         Ok(Some(secrets))
     }
 
     pub fn update<T>(&self, project: &str, env: &str, change: impl FnOnce(&mut Secrets) -> Result<T>) -> Result<T> {
         let (dir, file) = self.paths(project, env)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(".lock"))
-            .context("opening the project lock")?;
-        lock.lock().context("waiting for the project lock")?;
+        let lock = lock_project(&dir)?;
+        ensure!(
+            lock.metadata()?.len() == 0,
+            "project '{project}' is being deleted, or an earlier `hush project delete {project}` did not finish; nothing was written"
+        );
 
         let mut secrets = self.read(project, env)?.unwrap_or_default();
         let out = change(&mut secrets)?;
-        let plain = Zeroizing::new(serde_json::to_vec(&secrets)?);
+        let plain = to_json(&secrets, false)?;
         let sealed = crypto::seal(&self.key, &Self::aad(project, env), &plain)?;
 
         let mut tmp = NamedTempFile::new_in(&dir).context("creating a temporary file in the vault")?;
@@ -354,6 +514,88 @@ impl Vault {
             .with_context(|| format!("replacing {}", file.display()))?;
         drop(lock);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod freed_memory {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const MARKER: &str = "qx7-secret-marker-9f3b";
+    static FREED_WITH_MARKER: AtomicUsize = AtomicUsize::new(0);
+
+    struct ScanOnFree;
+
+    unsafe impl GlobalAlloc for ScanOnFree {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+            if block.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
+                FREED_WITH_MARKER.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: ScanOnFree = ScanOnFree;
+
+    pub(crate) fn freed_with_marker() -> usize {
+        FREED_WITH_MARKER.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn secret(repeats: usize, tail: &str) -> Zeroizing<String> {
+        let mut s = Zeroizing::new(String::with_capacity(repeats * MARKER.len() + tail.len()));
+        for _ in 0..repeats {
+            s.push_str(MARKER);
+        }
+        s.push_str(tail);
+        s
+    }
+
+    struct SmallReads<'a>(&'a [u8]);
+
+    impl io::Read for SmallReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = out.len().min(100).min(self.0.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn no_freed_block_still_holds_a_secret_value() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| {
+                s.insert("PLAIN".into(), secret(20, ""));
+                s.insert("ESCAPED".into(), secret(1, "\n\"$\\\u{1}/é😀"));
+                Ok(())
+            })
+            .unwrap();
+        let secrets = vault.read("demo", "dev").unwrap().unwrap();
+        assert_eq!(secrets["ESCAPED"].as_str(), secret(1, "\n\"$\\\u{1}/é😀").as_str());
+        drop(to_json(&secrets, true).unwrap());
+        drop(secrets);
+
+        let input = secret(400, "");
+        let read = SecretBuf::read_from(SmallReads(input.as_bytes())).unwrap();
+        assert_eq!(&read[..], input.as_bytes());
+        drop(read);
+        drop(input);
+
+        assert_eq!(freed_with_marker(), 0);
     }
 }
 
@@ -385,6 +627,98 @@ mod tests {
         fs::write(project.join("dev.hush"), "x").unwrap();
         let e = refuse_orphaned_files(home.path()).unwrap_err().to_string();
         assert!(e.contains("vault.toml") && e.contains("--recover"), "{e}");
+    }
+
+    #[test]
+    fn a_recovery_key_must_open_the_existing_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let key = crypto::new_key();
+        check_recovered_key(home.path(), &key).unwrap();
+        fs::create_dir_all(home.path().join("projects").join("demo")).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
+            .unwrap();
+        fs::write(home.path().join("projects").join("demo").join("prod.hush"), "damaged").unwrap();
+        let e = check_recovered_key(home.path(), &key).unwrap_err().to_string();
+        assert!(e.contains("opens none of the 2 encrypted files"), "{e}");
+        check_recovered_key(home.path(), &vault.key).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_project_waits_for_its_lock_and_turns_later_writers_away() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
+            .unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(dir.join(".lock")).unwrap();
+        writer.lock().unwrap();
+        let deleting = std::thread::spawn({
+            let home = home.path().to_path_buf();
+            move || delete_project(&home, "demo")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !deleting.is_finished() && dir.join("dev.hush").exists(),
+            "delete did not wait for the project lock"
+        );
+        writer.unlock().unwrap();
+        deleting.join().unwrap().unwrap();
+        assert!(!dir.exists());
+        writer.lock().unwrap();
+        assert!(
+            writer.metadata().unwrap().len() > 0,
+            "a waiting writer cannot tell the project is gone"
+        );
+        drop(writer);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".lock"), "deleted").unwrap();
+        let e = vault.update("demo", "dev", |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "a writer touched a deleted project"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_delete_that_fails_partway_keeps_turning_writers_away() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        vault
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
+            .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("dev.hush"))
+            .unwrap();
+        assert!(delete_project(home.path(), "demo").is_err());
+        drop(held);
+        let before = fs::read(dir.join("dev.hush")).unwrap();
+        let e = vault.update("demo", "dev", |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(fs::read(dir.join("dev.hush")).unwrap(), before);
+        delete_project(home.path(), "demo").unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -423,6 +757,28 @@ mod tests {
         assert!(message.starts_with("reading the hush key: "), "{message}");
     }
 
+    #[test]
+    fn json_strings_decode_like_serde_json() {
+        for raw in [
+            r#""""#,
+            r#""\ud83d\ude00 \u00e9 \/ \b\f\n\r\t \" \\""#,
+            r#""\ud83d""#,
+            r#""\ude00""#,
+            r#""\ud83d\u0041""#,
+            r#""\ud83dx""#,
+            r#""\x""#,
+            r#""\u12g4""#,
+            "1",
+            "{}",
+        ] {
+            assert_eq!(
+                json_string(raw).as_deref().map(String::as_str),
+                serde_json::from_str::<String>(raw).ok().as_deref(),
+                "{raw}"
+            );
+        }
+    }
+
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
 
@@ -439,6 +795,26 @@ mod tests {
         #![proptest_config(seeded())]
 
         #[test]
+        fn any_string_round_trips_through_the_vault_json(
+            value in "(?s).{0,40}",
+            escapes in r#"(\\["\\/bfnrt]|\\u[0-9a-fA-F]{4}|[^"\\\x00-\x1f]){0,20}"#,
+        ) {
+            let raw = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(json_string(&raw), Some(Zeroizing::new(value.clone())));
+            let raw = format!("\"{escapes}\"");
+            prop_assert_eq!(json_string(&raw), serde_json::from_str::<String>(&raw).ok().map(Zeroizing::new));
+            let secrets: Secrets = [
+                ("A".to_owned(), Zeroizing::new(value.clone())),
+                ("B_2".to_owned(), Zeroizing::new(escapes)),
+            ]
+            .into();
+            let plain: BTreeMap<&str, &str> = secrets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            prop_assert_eq!(&to_json(&secrets, false).unwrap()[..], &serde_json::to_vec(&plain).unwrap()[..]);
+            prop_assert_eq!(&to_json(&secrets, true).unwrap()[..], &serde_json::to_vec_pretty(&plain).unwrap()[..]);
+            prop_assert_eq!(from_json(&serde_json::to_vec(&plain).unwrap()), Some(secrets));
+        }
+
+        #[test]
         fn updates_read_back_as_one_map_and_never_reach_the_disk_in_plaintext(
             writes in proptest::collection::vec(("[A-Z_][A-Z0-9_]{0,8}", "[^\u{0}]{8,40}"), 1..6),
         ) {
@@ -452,11 +828,11 @@ mod tests {
             for (name, value) in &writes {
                 vault
                     .update("demo", "dev", |s| {
-                        s.insert(name.clone(), value.clone());
+                        s.insert(name.clone(), Zeroizing::new(value.clone()));
                         Ok(())
                     })
                     .unwrap();
-                expected.insert(name.clone(), value.clone());
+                expected.insert(name.clone(), Zeroizing::new(value.clone()));
             }
             prop_assert_eq!(vault.read("demo", "dev").unwrap(), Some(expected));
 
