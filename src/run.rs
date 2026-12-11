@@ -12,7 +12,9 @@ pub fn run(command: &[OsString], secrets: &Secrets) -> Result<i32> {
     let (prog, args) = command.split_first().context("no command given")?;
     let resolved = which::which(prog).with_context(|| format!("command not found: {}", prog.to_string_lossy()))?;
     let mut cmd = Command::new(&resolved);
-    cmd.args(args).env_remove("HUSH_KEY").envs(secrets);
+    cmd.args(args)
+        .env_remove("HUSH_KEY")
+        .envs(secrets.iter().map(|(k, v)| (k, v.as_str())));
 
     #[cfg(unix)]
     {
