@@ -640,7 +640,7 @@ mod tests {
             key: crypto::new_key(),
         };
         vault
-            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
             .unwrap();
         fs::write(home.path().join("projects").join("demo").join("prod.hush"), "damaged").unwrap();
         let e = check_recovered_key(home.path(), &key).unwrap_err().to_string();
@@ -658,7 +658,7 @@ mod tests {
             key: crypto::new_key(),
         };
         vault
-            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
             .unwrap();
         let writer = fs::OpenOptions::new().write(true).open(dir.join(".lock")).unwrap();
         writer.lock().unwrap();
@@ -704,7 +704,7 @@ mod tests {
             key: crypto::new_key(),
         };
         vault
-            .update("demo", "dev", |s| Ok(s.insert("A".into(), "1".into())))
+            .update("demo", "dev", |s| Ok(s.insert("A".into(), Zeroizing::new("1".into()))))
             .unwrap();
         let held = fs::OpenOptions::new()
             .read(true)
