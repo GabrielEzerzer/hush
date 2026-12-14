@@ -530,7 +530,7 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
 }
 
 pub mod win {
-    use std::cell::RefCell;
+    use std::cell::{RefCell, RefMut};
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1012,6 +1012,7 @@ pub mod win {
         needs_paint: bool,
         revealed_once: bool,
         accesskit: Option<accesskit_windows::Adapter>,
+        ak_events: Vec<accesskit_windows::QueuedEvents>,
         ak_actions: Arc<Mutex<Vec<ActionRequest>>>,
         alive: Arc<AtomicBool>,
         in_paint: Arc<AtomicBool>,
@@ -1106,7 +1107,7 @@ pub mod win {
                 && let Some(ak) = self.accesskit.as_mut()
                 && let Some(events) = ak.update_if_active(|| update)
             {
-                events.raise();
+                self.ak_events.push(events);
             }
 
             let textures_changed = !full_output.textures_delta.is_empty();
@@ -1269,7 +1270,7 @@ pub mod win {
                     if let Some(ak) = self.accesskit.as_mut()
                         && let Some(ev) = ak.update_window_focus_state(true)
                     {
-                        ev.raise();
+                        self.ak_events.push(ev);
                     }
                     self.needs_paint = true;
                     Some(0)
@@ -1280,7 +1281,7 @@ pub mod win {
                     if let Some(ak) = self.accesskit.as_mut()
                         && let Some(ev) = ak.update_window_focus_state(false)
                     {
-                        ev.raise();
+                        self.ak_events.push(ev);
                     }
                     self.needs_paint = true;
                     Some(0)
@@ -1456,32 +1457,34 @@ pub mod win {
                     }
                     Some(0)
                 }
-                WM_GETOBJECT => {
-                    let objid = lparam as i32;
-                    if objid != UIA_ROOT_OBJECT_ID && objid != OBJID_CLIENT {
-                        return None;
-                    }
-                    let adapter = self.accesskit.get_or_insert_with(|| {
-                        let handler = PendingActions {
-                            hwnd: self.hwnd as isize,
-                            alive: self.alive.clone(),
-                            queue: self.ak_actions.clone(),
-                        };
-                        accesskit_windows::Adapter::new(accesskit_windows::HWND(self.hwnd), self.focused, handler)
-                    });
-                    self.egui_ctx.enable_accesskit();
-                    self.needs_paint = true;
-                    let mut activation = DeferredActivation;
-                    let result = adapter.handle_wm_getobject(
-                        accesskit_windows::WPARAM(wparam),
-                        accesskit_windows::LPARAM(lparam),
-                        &mut activation,
-                    )?;
-                    let lres: accesskit_windows::LRESULT = result.into();
-                    Some(lres.0)
-                }
                 _ => None,
             }
+        }
+
+        fn accessibility_object(
+            &mut self,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> Option<impl Into<accesskit_windows::LRESULT> + use<>> {
+            let objid = lparam as i32;
+            if objid != UIA_ROOT_OBJECT_ID && objid != OBJID_CLIENT {
+                return None;
+            }
+            let adapter = self.accesskit.get_or_insert_with(|| {
+                let handler = PendingActions {
+                    hwnd: self.hwnd as isize,
+                    alive: self.alive.clone(),
+                    queue: self.ak_actions.clone(),
+                };
+                accesskit_windows::Adapter::new(accesskit_windows::HWND(self.hwnd), self.focused, handler)
+            });
+            self.egui_ctx.enable_accesskit();
+            self.needs_paint = true;
+            adapter.handle_wm_getobject(
+                accesskit_windows::WPARAM(wparam),
+                accesskit_windows::LPARAM(lparam),
+                &mut DeferredActivation,
+            )
         }
     }
 
@@ -1498,9 +1501,19 @@ pub mod win {
                     return;
                 }
                 for (msg, wparam, lparam) in batch {
-                    self.window.borrow_mut().handle_message(msg, wparam, lparam);
+                    let mut window = self.window.borrow_mut();
+                    window.handle_message(msg, wparam, lparam);
+                    raise_events(window);
                 }
             }
+        }
+    }
+
+    fn raise_events(mut window: RefMut<'_, ActiveWindow>) {
+        let events = std::mem::take(&mut window.ak_events);
+        drop(window);
+        for event in events {
+            event.raise();
         }
     }
 
@@ -1510,8 +1523,18 @@ pub mod win {
         // SAFETY: null, or the Slot run() keeps alive until it clears GWLP_USERDATA; only shared refs are made.
         if let Some(slot) = unsafe { slot.as_ref() } {
             match slot.window.try_borrow_mut() {
+                Ok(mut window) if msg == WM_GETOBJECT => {
+                    let object = window.accessibility_object(wparam, lparam);
+                    drop(window);
+                    if let Some(object) = object {
+                        let result: accesskit_windows::LRESULT = object.into();
+                        return result.0;
+                    }
+                }
                 Ok(mut window) => {
-                    if let Some(res) = window.handle_message(msg, wparam, lparam) {
+                    let handled = window.handle_message(msg, wparam, lparam);
+                    raise_events(window);
+                    if let Some(res) = handled {
                         return res;
                     }
                 }
@@ -1662,6 +1685,7 @@ pub mod win {
             needs_paint: true,
             revealed_once: false,
             accesskit: None,
+            ak_events: Vec::new(),
             ak_actions: Arc::new(Mutex::new(Vec::new())),
             alive: alive.clone(),
             in_paint,
@@ -1694,6 +1718,7 @@ pub mod win {
                 let mut window = slot.window.borrow_mut();
                 if window.needs_paint || window.next_repaint.is_some_and(|t| Instant::now() >= t) {
                     window.paint();
+                    raise_events(window);
                     continue;
                 }
                 window.next_repaint

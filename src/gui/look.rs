@@ -139,9 +139,11 @@ pub fn key(size: f32) -> FontId {
 #[cfg(windows)]
 fn system_font(file: &str) -> Option<Arc<FontData>> {
     use std::collections::BTreeMap;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
 
     static CACHE: OnceLock<Mutex<BTreeMap<String, Option<Arc<FontData>>>>> = OnceLock::new();
@@ -153,7 +155,11 @@ fn system_font(file: &str) -> Option<Arc<FontData>> {
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let path = std::path::Path::new(&windows).join("Fonts").join(file);
     let mapped = (|| {
-        let handle = std::fs::File::open(&path).ok()?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .ok()?;
         let len = usize::try_from(handle.metadata().ok()?.len()).ok()?;
         if len == 0 {
             return None;
@@ -181,10 +187,12 @@ fn system_font(file: &str) -> Option<Arc<FontData>> {
         if view.Value.is_null() {
             return None;
         }
-        // SAFETY: view.Value points to len immutable bytes mapped for the lifetime of the process.
+        std::mem::forget(handle);
+        // SAFETY: the view holds len bytes until exit, and the leaked handle's share mode refuses every writer.
         let bytes = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), len) };
         Some(Arc::new(FontData::from_static(bytes)))
-    })();
+    })()
+    .or_else(|| Some(Arc::new(FontData::from_owned(std::fs::read(&path).ok()?))));
     guard.insert(file.to_owned(), mapped.clone());
     mapped
 }
