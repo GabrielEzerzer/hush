@@ -529,8 +529,8 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
     }
 }
 
-#[cfg(windows)]
 pub mod win {
+    use std::cell::RefCell;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -548,7 +548,7 @@ pub mod win {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -574,7 +574,6 @@ pub mod win {
     };
 
     use crate::app::{App, Shared};
-    use crate::instance::Instance;
     use crate::preferences::Preferences;
     use crate::software::Rasterizer;
     use crate::{look, window};
@@ -887,6 +886,47 @@ pub mod win {
         }
     }
 
+    const DIGITS: [Key; 10] = [
+        Key::Num0,
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    const LETTERS: [Key; 26] = [
+        Key::A,
+        Key::B,
+        Key::C,
+        Key::D,
+        Key::E,
+        Key::F,
+        Key::G,
+        Key::H,
+        Key::I,
+        Key::J,
+        Key::K,
+        Key::L,
+        Key::M,
+        Key::N,
+        Key::O,
+        Key::P,
+        Key::Q,
+        Key::R,
+        Key::S,
+        Key::T,
+        Key::U,
+        Key::V,
+        Key::W,
+        Key::X,
+        Key::Y,
+        Key::Z,
+    ];
+
     fn map_vk(vk: u16) -> Option<Key> {
         Some(match vk {
             VK_DOWN => Key::ArrowDown,
@@ -903,42 +943,8 @@ pub mod win {
             VK_END => Key::End,
             VK_PRIOR => Key::PageUp,
             VK_NEXT => Key::PageDown,
-            0x30 => Key::Num0,
-            0x31 => Key::Num1,
-            0x32 => Key::Num2,
-            0x33 => Key::Num3,
-            0x34 => Key::Num4,
-            0x35 => Key::Num5,
-            0x36 => Key::Num6,
-            0x37 => Key::Num7,
-            0x38 => Key::Num8,
-            0x39 => Key::Num9,
-            0x41 => Key::A,
-            0x42 => Key::B,
-            0x43 => Key::C,
-            0x44 => Key::D,
-            0x45 => Key::E,
-            0x46 => Key::F,
-            0x47 => Key::G,
-            0x48 => Key::H,
-            0x49 => Key::I,
-            0x4A => Key::J,
-            0x4B => Key::K,
-            0x4C => Key::L,
-            0x4D => Key::M,
-            0x4E => Key::N,
-            0x4F => Key::O,
-            0x50 => Key::P,
-            0x51 => Key::Q,
-            0x52 => Key::R,
-            0x53 => Key::S,
-            0x54 => Key::T,
-            0x55 => Key::U,
-            0x56 => Key::V,
-            0x57 => Key::W,
-            0x58 => Key::X,
-            0x59 => Key::Y,
-            0x5A => Key::Z,
+            0x30..=0x39 => DIGITS[usize::from(vk - 0x30)],
+            0x41..=0x5A => LETTERS[usize::from(vk - 0x41)],
             _ => return None,
         })
     }
@@ -949,60 +955,39 @@ pub mod win {
         pos2(x, y)
     }
 
-    fn monitor_rect_for_window(hwnd: HWND) -> RECT {
+    fn monitor_rect(monitor: HMONITOR) -> RECT {
+        let fallback = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            rcWork: RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
+            rcMonitor: fallback,
+            rcWork: fallback,
             dwFlags: 0,
         };
-        // SAFETY: MonitorFromWindow and GetMonitorInfoW read the monitor rect into our initialized struct.
+        // SAFETY: GetMonitorInfoW writes into info, whose cbSize is set, and fails harmlessly on a null monitor.
         unsafe {
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if !monitor.is_null() {
-                GetMonitorInfoW(monitor, &mut info);
-            }
+            GetMonitorInfoW(monitor, &mut info);
         }
         info.rcMonitor
     }
 
+    fn monitor_rect_for_window(hwnd: HWND) -> RECT {
+        // SAFETY: MonitorFromWindow takes a window handle and no pointers.
+        monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
     fn cursor_monitor_rect() -> RECT {
         let mut pt = POINT { x: 0, y: 0 };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            rcWork: RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            dwFlags: 0,
-        };
-        // SAFETY: Win32 monitor query into initialized stack structs.
+        // SAFETY: GetCursorPos writes the cursor position into pt.
         unsafe {
             GetCursorPos(&mut pt);
-            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            if !monitor.is_null() {
-                GetMonitorInfoW(monitor, &mut info);
-            }
         }
-        info.rcMonitor
+        // SAFETY: MonitorFromPoint takes a point by value and no pointers.
+        monitor_rect(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
     }
 
     struct ActiveWindow {
@@ -1030,7 +1015,6 @@ pub mod win {
         ak_actions: Arc<Mutex<Vec<ActionRequest>>>,
         alive: Arc<AtomicBool>,
         in_paint: Arc<AtomicBool>,
-        _lock: Option<std::fs::File>,
     }
 
     impl ActiveWindow {
@@ -1501,27 +1485,49 @@ pub mod win {
         }
     }
 
-    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        // SAFETY: GWLP_USERDATA stores the ActiveWindow pointer installed during run() until DestroyWindow.
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ActiveWindow;
-        if !ptr.is_null() {
-            // SAFETY: ptr is valid for the duration of the message loop on this single UI thread.
-            let state = unsafe { &mut *ptr };
-            if let Some(res) = state.handle_message(msg, wparam, lparam) {
-                return res;
+    struct Slot {
+        window: RefCell<ActiveWindow>,
+        deferred: RefCell<Vec<(u32, WPARAM, LPARAM)>>,
+    }
+
+    impl Slot {
+        fn settle(&self) {
+            loop {
+                let batch = std::mem::take(&mut *self.deferred.borrow_mut());
+                if batch.is_empty() {
+                    return;
+                }
+                for (msg, wparam, lparam) in batch {
+                    self.window.borrow_mut().handle_message(msg, wparam, lparam);
+                }
             }
         }
-        // SAFETY: forwards unhandled messages to Win32 default window procedure.
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: GetWindowLongPtrW reads the user data of the window this procedure was called for.
+        let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
+        // SAFETY: the pointer is null or the Slot that run() keeps alive until it clears GWLP_USERDATA, and only
+        // shared references to it are ever made.
+        if let Some(slot) = unsafe { slot.as_ref() } {
+            match slot.window.try_borrow_mut() {
+                Ok(mut window) => {
+                    if let Some(res) = window.handle_message(msg, wparam, lparam) {
+                        return res;
+                    }
+                }
+                Err(_) if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_CLOSE) => {
+                    slot.deferred.borrow_mut().push((msg, wparam, lparam));
+                    return 0;
+                }
+                Err(_) => {}
+            }
+        }
+        // SAFETY: forwards unhandled messages to the default window procedure with the arguments Windows gave.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    pub fn run(
-        home: Result<PathBuf, String>,
-        hidden: bool,
-        exit_on_hide: bool,
-        control: Option<(String, u32)>,
-        instance: Option<Instance>,
-    ) -> ExitCode {
+    pub fn run(home: Result<PathBuf, String>, control: Option<(String, u32)>) -> ExitCode {
         // SAFETY: enables per-monitor DPI awareness before any window is created.
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1621,7 +1627,7 @@ pub mod win {
             }
         });
 
-        let shared = Shared::new(egui_ctx.clone(), window::Window::from_hwnd(hwnd_raw), !hidden);
+        let shared = Shared::new(egui_ctx.clone(), window::Window::from_hwnd(hwnd_raw), true);
         let mut control_handles = if let Some((prefix, parent_pid)) = control {
             match ControlHandles::open(&prefix, parent_pid) {
                 Some(handles) => Some(handles),
@@ -1633,13 +1639,9 @@ pub mod win {
         } else {
             None
         };
-        let lock = instance.map(|i| {
-            let on_launch = shared.clone();
-            i.listen(move || on_launch.summon())
-        });
-        let app = App::new(shared.clone(), home, preferences, exit_on_hide);
+        let app = App::new(shared.clone(), home, preferences);
 
-        let mut active = Box::new(ActiveWindow {
+        let window = ActiveWindow {
             hwnd,
             egui_ctx,
             app,
@@ -1659,75 +1661,77 @@ pub mod win {
             last_paint: Instant::now(),
             next_repaint: None,
             needs_paint: true,
-            revealed_once: hidden,
+            revealed_once: false,
             accesskit: None,
             ak_actions: Arc::new(Mutex::new(Vec::new())),
             alive: alive.clone(),
             in_paint,
-            _lock: lock,
-        });
-
-        let active_ptr: *mut ActiveWindow = &mut *active;
-        // SAFETY: stores active_ptr in GWLP_USERDATA; cleared before active is dropped.
+        };
+        let slot = Slot {
+            window: RefCell::new(window),
+            deferred: RefCell::new(Vec::new()),
+        };
+        // SAFETY: slot outlives the message loop below and GWLP_USERDATA is cleared before it is dropped.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, active_ptr as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const slot as isize);
         }
 
-        active.paint();
-
-        // SAFETY: MSG is a plain Win32 POD struct whose zero representation is valid.
+        // SAFETY: MSG is a plain Win32 struct whose all-zero representation is valid.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
-        let mut quit = false;
-        while !quit {
-            // SAFETY: drains all pending Win32 messages for this thread.
+        'run: loop {
+            // SAFETY: PeekMessageW writes the next pending message for this thread into msg.
             while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 if msg.message == WM_QUIT {
-                    quit = true;
-                    break;
+                    break 'run;
                 }
-                // SAFETY: translates and dispatches the message retrieved by PeekMessageW.
+                // SAFETY: msg was filled in by PeekMessageW above.
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
-            if quit {
-                break;
-            }
-            let due = active.next_repaint.is_some_and(|t| Instant::now() >= t);
-            if active.needs_paint || due {
-                active.paint();
-                continue;
-            }
-            let timeout = active.next_repaint.map_or(INFINITE, |t| {
+            slot.settle();
+            let next_repaint = {
+                let mut window = slot.window.borrow_mut();
+                if window.needs_paint || window.next_repaint.is_some_and(|t| Instant::now() >= t) {
+                    window.paint();
+                    continue;
+                }
+                window.next_repaint
+            };
+            let timeout = next_repaint.map_or(INFINITE, |t| {
                 t.saturating_duration_since(Instant::now())
                     .as_millis()
                     .clamp(1, u32::MAX as u128) as u32
             });
             let handles: &[HANDLE] = control_handles.as_ref().map_or(&[], |c| c.raw.as_slice());
-            let ptr = if handles.is_empty() {
-                std::ptr::null()
-            } else {
-                handles.as_ptr()
-            };
-            // SAFETY: blocks in kernel until a control handle signals, a message arrives, or next_repaint is due.
+            // SAFETY: handles holds open handles owned by control_handles, or is empty, in which case the pointer
+            // is never read.
             let wait = unsafe {
-                MsgWaitForMultipleObjectsEx(handles.len() as u32, ptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                MsgWaitForMultipleObjectsEx(
+                    handles.len() as u32,
+                    handles.as_ptr(),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
             };
-            if !handles.is_empty() {
-                if wait == WAIT_OBJECT_0 {
-                    shared.summon();
-                    active.needs_paint = true;
-                } else if wait == WAIT_OBJECT_0 + 1 || wait == WAIT_OBJECT_0 + 2 {
-                    control_handles = None;
-                    shared.request_hide();
-                    active.needs_paint = true;
-                }
+            if handles.is_empty() {
+                continue;
             }
+            if wait == WAIT_OBJECT_0 {
+                shared.summon();
+            } else if wait == WAIT_OBJECT_0 + 1 || wait == WAIT_OBJECT_0 + 2 {
+                control_handles = None;
+                shared.request_hide();
+            } else {
+                continue;
+            }
+            slot.window.borrow_mut().needs_paint = true;
         }
 
         alive.store(false, Ordering::SeqCst);
-        // SAFETY: detaches active_ptr before destroying hwnd and dropping active.
+        // SAFETY: clears the Slot pointer before the window is destroyed and slot is dropped.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);

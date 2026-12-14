@@ -272,18 +272,12 @@ pub struct App {
     focus_started: Option<Instant>,
     painted: bool,
     blanking: u8,
-    exit_on_hide: bool,
     notice: Option<(String, Instant)>,
     copy_done: (mpsc::Sender<Copied>, mpsc::Receiver<Copied>),
 }
 
 impl App {
-    pub fn new(
-        shared: Arc<Shared>,
-        home: Result<PathBuf, String>,
-        preferences: Preferences,
-        exit_on_hide: bool,
-    ) -> App {
+    pub fn new(shared: Arc<Shared>, home: Result<PathBuf, String>, preferences: Preferences) -> App {
         App {
             preferences,
             shared,
@@ -298,7 +292,6 @@ impl App {
             focus_started: None,
             painted: false,
             blanking: 0,
-            exit_on_hide,
             notice: None,
             copy_done: mpsc::channel(),
         }
@@ -590,11 +583,11 @@ impl App {
             if self.blanking > 0 {
                 ctx.request_repaint();
             } else if !self.shared.showing.load(Ordering::SeqCst) {
-                if self.exit_on_hide {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.send_viewport_cmd(if cfg!(windows) {
+                    ViewportCommand::Close
                 } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                }
+                    ViewportCommand::Visible(false)
+                });
             }
             return;
         }
