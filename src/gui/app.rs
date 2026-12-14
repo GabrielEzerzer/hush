@@ -168,10 +168,18 @@ impl ProjectView {
         self.highlight = None;
     }
 
-    fn mark_copied(&mut self, project: &str, env: &str, name: String) {
+    fn finish_copy(
+        &mut self,
+        project: &str,
+        env: &str,
+        name: String,
+        result: Result<(), String>,
+    ) -> Result<(), String> {
         if self.project == project && self.env == env {
+            result?;
             self.copied.insert(name, Instant::now());
         }
+        Ok(())
     }
 }
 
@@ -240,6 +248,7 @@ pub struct App {
     selected: usize,
     focus_search: bool,
     had_focus: bool,
+    focus_started: Option<Instant>,
     painted: bool,
     blanking: u8,
     notice: Option<(String, Instant)>,
@@ -258,6 +267,7 @@ impl App {
             selected: 0,
             focus_search: true,
             had_focus: false,
+            focus_started: None,
             painted: false,
             blanking: 0,
             notice: None,
@@ -289,6 +299,8 @@ impl App {
         self.open = None;
         self.query.clear();
         ctx.memory_mut(|m| m.data = Default::default());
+        self.focus_started = None;
+        self.notice = None;
         self.blanking = BLANK_PASSES;
     }
 
@@ -326,6 +338,7 @@ impl App {
             }
             Action::OpenAdd => self.view = View::Add(AddView::new()),
             Action::Home => {
+                self.notice = None;
                 self.view = View::Home;
                 self.focus_search = true;
                 ctx.data_mut(|d| d.remove::<TextEditState>(Id::new(ADD_VALUE)));
@@ -334,6 +347,7 @@ impl App {
                 if let View::Project(view) = &mut self.view {
                     match open.names(&view.project, &env) {
                         Ok(names) => {
+                            self.notice = None;
                             view.switch_env(env, names);
                         }
                         Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
@@ -497,6 +511,9 @@ impl eframe::App for App {
         if self.shared.just_shown.swap(false, Ordering::SeqCst) && self.shared.showing.load(Ordering::SeqCst) {
             self.blanking = 0;
             self.on_show();
+            if cfg!(target_os = "linux") {
+                self.focus_started = Some(Instant::now());
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -507,12 +524,10 @@ impl eframe::App for App {
                 let now = u64::try_from(now_and_offset().0).unwrap_or(0);
                 open.usage.insert(vault::usage_key(&project, &env, &name), now);
             }
-            match (result, &mut self.view) {
-                (Ok(()), View::Project(view)) => {
-                    view.mark_copied(&project, &env, name);
-                }
-                (Ok(()), _) => {}
-                (Err(e), _) => self.notice = Some((e, Instant::now())),
+            if let View::Project(view) = &mut self.view
+                && let Err(e) = view.finish_copy(&project, &env, name, result)
+            {
+                self.notice = Some((e, Instant::now()));
             }
         }
         if self.shared.showing.load(Ordering::SeqCst) {
@@ -523,6 +538,13 @@ impl eframe::App for App {
             }
             if escape || (self.had_focus && focused == Some(false)) {
                 self.hide(ctx);
+            } else if let Some(started) = self.focus_started {
+                if self.had_focus || started.elapsed() >= Duration::from_millis(250) {
+                    self.focus_started = None;
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                }
             }
         }
         if self.blanking > 0 {
@@ -1227,12 +1249,22 @@ mod tests {
     #[test]
     fn copy_markers_belong_to_the_original_project_and_environment() {
         let mut view = demo_view();
-        view.mark_copied("demo", "dev", "TOKEN".into());
+        view.finish_copy("demo", "dev", "TOKEN".into(), Ok(())).unwrap();
         assert!(view.copied.contains_key("TOKEN"));
         view.switch_env("staging".into(), vec!["TOKEN".into()]);
         assert!(view.copied.is_empty());
-        view.mark_copied("demo", "dev", "TOKEN".into());
-        view.mark_copied("other", "staging", "TOKEN".into());
+        view.finish_copy("demo", "dev", "TOKEN".into(), Ok(())).unwrap();
+        view.finish_copy("other", "staging", "TOKEN".into(), Ok(())).unwrap();
+        assert!(view.copied.is_empty());
+    }
+
+    #[test]
+    fn late_copy_errors_are_only_reported_in_the_original_view() {
+        let mut view = demo_view();
+        let mut failed = |project, env| view.finish_copy(project, env, "TOKEN".into(), Err("busy".into()));
+        assert!(failed("other", "dev").is_ok());
+        assert!(failed("demo", "staging").is_ok());
+        assert_eq!(failed("demo", "dev").unwrap_err(), "busy");
         assert!(view.copied.is_empty());
     }
 
