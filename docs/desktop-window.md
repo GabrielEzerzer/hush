@@ -42,8 +42,8 @@ On Windows, `hush-gui` runs as two processes. A small resident process owns the 
 | CPU while hidden | 0% |
 | CPU while shown and idle | under 1% |
 | `hush-gui.exe` | 1.5 MB |
-| `hush.exe` | 0.95 MB |
+| `hush.exe` | 0.93 MB |
 
 While the window is shown, both processes run, so the total is about 5 MB. The time from hotkey to window was measured on a vault of 20 projects, before the window process began loading UI Automation on every show for screen readers. The memory, CPU and file sizes were measured on commit `5c4ce8d` with a vault of 7 projects: private memory as Windows reports it for each process, and CPU over 2 s while shown and 5 s while hidden.
 
-The recording in the README uses a throwaway vault with fake values.
+The recordings in the README use throwaway vaults with fake values; [`docs-assets/demo.tape`](../docs-assets/demo.tape) records the terminal one with [vhs](https://github.com/charmbracelet/vhs).
