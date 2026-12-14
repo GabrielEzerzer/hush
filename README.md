@@ -100,7 +100,7 @@ Without a name, `hush init` uses the main checkout's folder name in lowercase, s
 
 To pipe a value in, for example from a script: `printf '%s' "$VALUE" | hush set NAME`. One trailing newline (or CRLF) is removed. An empty value is refused and the stored secret stays as it was.
 
-`hush copy` returns as soon as the value is on the clipboard; a small background copy of hush clears it 30 s later if the clipboard still holds that value, so anything you copy in the meantime is left alone. On Windows the value is marked to stay out of clipboard history, the cloud clipboard and clipboard monitors; on macOS it carries the `org.nspasteboard.ConcealedType` marker that clipboard managers honour. On Linux it carries the `x-kde-passwordManagerHint` marker that KDE's Klipper honours, and it needs an X11 display (Wayland desktops provide one through XWayland); without a display it fails with an error. The clearing is done by that background helper: if it is stopped before the 30 s are up, for example by logging out or killing it, the value stays on the clipboard.
+`hush copy` returns as soon as the value is on the clipboard; a small background copy of hush clears it 30 s later if the clipboard still holds that value, so anything you copy in the meantime is left alone. On Windows the value is marked to stay out of clipboard history, the cloud clipboard and clipboard monitors; on macOS it carries the `org.nspasteboard.ConcealedType` marker that clipboard managers honour. On Linux it carries the `x-kde-passwordManagerHint` marker that KDE's Klipper honours, and it needs an X11 display (on Wayland this requires XWayland); without a display it fails with an error. The clearing is done by that background helper: if it is stopped before the 30 s are up, for example by logging out or killing it, the value stays on the clipboard.
 
 `get`, `run` and `copy` record when each secret was last used, in `usage.hush` in the vault folder, encrypted like the secrets. It holds times, never values.
 
@@ -126,7 +126,7 @@ To start it at login:
 
 - **Windows.** Press Win+R, open `shell:startup`, and create a shortcut there to `hush-gui.exe` with `--hidden` after the path in the shortcut's target.
 - **macOS.** Add `hush-gui` under System Settings > General > Login Items, or start `hush-gui --hidden` from a LaunchAgent.
-- **Linux.** Create `~/.config/autostart/hush-gui.desktop` with `[Desktop Entry]`, `Type=Application`, `Name=hush` and `Exec=hush-gui --hidden`. The hotkey uses X11, so on a Wayland desktop it may only work while an X11 window has focus.
+- **Linux.** Create `~/.config/autostart/hush-gui.desktop` with `[Desktop Entry]`, `Type=Application`, `Name=hush` and `Exec=hush-gui --hidden`. The window and clipboard require X11 or XWayland. Native Wayland cannot hide and refocus this window. Under XWayland the hotkey may only work while an X11 window has focus.
 
 The window has only been run on Windows; on macOS and Linux it is untested.
 

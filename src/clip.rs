@@ -98,7 +98,7 @@ pub fn hold(mut board: System, copied: &str) {
     clear_if_unchanged(&mut board, copied, RETRY_PAUSE);
 }
 
-pub fn spawn_holder(exe: &Path, home: &Path, args: &[OsString]) -> Result<()> {
+pub fn spawn_holder(exe: &Path, home: &Path, args: &[OsString]) -> Result<std::process::Child> {
     let home = std::path::absolute(home).context("resolving the vault folder")?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -117,7 +117,7 @@ pub fn spawn_holder(exe: &Path, home: &Path, args: &[OsString]) -> Result<()> {
         .read_line(&mut line)
         .context("waiting for the clipboard helper")?;
     if line.trim_end() == READY {
-        return Ok(());
+        return Ok(child);
     }
     report
         .read_to_string(&mut line)

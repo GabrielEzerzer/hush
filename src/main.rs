@@ -242,7 +242,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             }
             args.extend(["copy".into(), "--hold".into(), "--".into(), name.into()]);
             let exe = std::env::current_exe().context("finding the hush binary")?;
-            clip::spawn_holder(&exe, &home, &args)?;
+            drop(clip::spawn_holder(&exe, &home, &args)?);
             eprintln!(
                 "{} {} from {}; clears in {} s.",
                 paint(OK, "Copied"),

@@ -43,6 +43,11 @@ fn main() -> ExitCode {
             .with_taskbar(false)
             .with_visible(!hidden),
         centered: true,
+        #[cfg(target_os = "linux")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        })),
         ..Default::default()
     };
     let started = eframe::run_native(

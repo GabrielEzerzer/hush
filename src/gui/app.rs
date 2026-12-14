@@ -159,6 +159,22 @@ struct ProjectView {
     copied: BTreeMap<String, Instant>,
 }
 
+impl ProjectView {
+    fn switch_env(&mut self, env: String, names: Vec<String>) {
+        self.names = names;
+        self.env = env;
+        self.revealed.clear();
+        self.copied.clear();
+        self.highlight = None;
+    }
+
+    fn mark_copied(&mut self, project: &str, env: &str, name: String) {
+        if self.project == project && self.env == env {
+            self.copied.insert(name, Instant::now());
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     Project,
@@ -318,10 +334,7 @@ impl App {
                 if let View::Project(view) = &mut self.view {
                     match open.names(&view.project, &env) {
                         Ok(names) => {
-                            view.names = names;
-                            view.env = env;
-                            view.revealed.clear();
-                            view.highlight = None;
+                            view.switch_env(env, names);
                         }
                         Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
                     }
@@ -443,8 +456,12 @@ fn copy_in_background(
                 clip::spawn_holder(&hush, &home, &args)
             })
             .map_err(|e| format!("{e:#}"));
-        let _ = done.send((project, env, name, result));
+        let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
+        let _ = done.send((project, env, name, status));
         ctx.request_repaint();
+        if let Ok(mut child) = result {
+            let _ = child.wait();
+        }
     });
 }
 
@@ -492,7 +509,7 @@ impl eframe::App for App {
             }
             match (result, &mut self.view) {
                 (Ok(()), View::Project(view)) => {
-                    view.copied.insert(name, Instant::now());
+                    view.mark_copied(&project, &env, name);
                 }
                 (Ok(()), _) => {}
                 (Err(e), _) => self.notice = Some((e, Instant::now())),
@@ -1194,10 +1211,8 @@ fn named(response: Response, label: &str) -> Response {
 mod tests {
     use super::*;
 
-    fn galleys_left_after(blank_passes: u8) -> usize {
-        let ctx = egui::Context::default();
-        look::install_fonts(&ctx);
-        let mut view = ProjectView {
+    fn demo_view() -> ProjectView {
+        ProjectView {
             project: "demo".to_owned(),
             envs: vec!["dev".to_owned()],
             env: "dev".to_owned(),
@@ -1206,7 +1221,25 @@ mod tests {
             highlight: None,
             scroll_to_highlight: false,
             copied: BTreeMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn copy_markers_belong_to_the_original_project_and_environment() {
+        let mut view = demo_view();
+        view.mark_copied("demo", "dev", "TOKEN".into());
+        assert!(view.copied.contains_key("TOKEN"));
+        view.switch_env("staging".into(), vec!["TOKEN".into()]);
+        assert!(view.copied.is_empty());
+        view.mark_copied("demo", "dev", "TOKEN".into());
+        view.mark_copied("other", "staging", "TOKEN".into());
+        assert!(view.copied.is_empty());
+    }
+
+    fn galleys_left_after(blank_passes: u8) -> usize {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
         for _ in 0..2 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| project_view(ui, &mut view, &mut Vec::new()));
