@@ -1,7 +1,7 @@
 //! Showing the window from outside its frame loop. A hidden window gets no repaint on Windows, so the hotkey and the
 //! second-launch signal show it with Win32 calls there; other systems get a viewport command and a repaint.
 
-use eframe::egui::{Context, ViewportCommand};
+use egui::{Context, ViewportCommand};
 
 #[derive(Clone, Copy)]
 pub struct Window {
@@ -10,21 +10,14 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn of(cc: &eframe::CreationContext) -> Window {
-        #[cfg(windows)]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => 0,
-            };
-            Window { hwnd }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = cc;
-            Window {}
-        }
+    #[cfg(not(windows))]
+    pub fn of(_cc: &eframe::CreationContext) -> Window {
+        Window {}
+    }
+
+    #[cfg(windows)]
+    pub fn from_hwnd(hwnd: isize) -> Window {
+        Window { hwnd }
     }
 
     pub fn show(self, ctx: &Context) {

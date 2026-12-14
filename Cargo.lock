@@ -1786,6 +1786,8 @@ dependencies = [
  "dirs",
  "dotenvy",
  "eframe",
+ "egui",
+ "egui-winit",
  "global-hotkey",
  "hex",
  "keyring",

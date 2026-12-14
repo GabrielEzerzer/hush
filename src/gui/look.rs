@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape};
-use eframe::egui::style::ScrollStyle;
-use eframe::egui::{
+use egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape};
+use egui::style::ScrollStyle;
+use egui::{
     Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
     Ui, Vec2, pos2, vec2,
 };
@@ -133,7 +133,7 @@ pub fn key(size: f32) -> FontId {
 }
 
 fn system_font(file: &str) -> Option<Vec<u8>> {
-    let windows = std::env::var_os("WINDIR")?;
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()
 }
 
@@ -203,7 +203,7 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         }
         Icon::Copy => {
             let back = Rect::from_min_max(p(9.0, 9.0), p(21.0, 21.0));
-            painter.rect_stroke(back, 2.0 * scale, width(2.0), eframe::egui::StrokeKind::Middle);
+            painter.rect_stroke(back, 2.0 * scale, width(2.0), egui::StrokeKind::Middle);
             line(
                 &[
                     (5.0, 15.0),
@@ -223,7 +223,7 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         }
         Icon::Dice => {
             let body = Rect::from_min_max(p(3.0, 3.0), p(21.0, 21.0));
-            painter.rect_stroke(body, 4.0 * scale, width(2.0), eframe::egui::StrokeKind::Middle);
+            painter.rect_stroke(body, 4.0 * scale, width(2.0), egui::StrokeKind::Middle);
             for (x, y) in [(8.5, 8.5), (15.5, 15.5), (12.0, 12.0)] {
                 painter.circle_filled(p(x, y), 1.3 * scale, color);
             }

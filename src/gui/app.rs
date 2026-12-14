@@ -9,9 +9,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
-use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{
+use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text_edit::TextEditState;
+use egui::{
     self, Align, Align2, Color32, Event, FocusDirection, Id, Key, Layout, Margin, Modifiers, Rect, Response, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextFormat, Ui, UiBuilder, Vec2, ViewportCommand,
     WidgetInfo, WidgetType, pos2, vec2,
@@ -515,12 +515,8 @@ fn move_cursor_to_end(ctx: &egui::Context, id: &str, chars: usize) {
     state.store(ctx, id);
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.painted, true) {
             if self.preferences.size(ctx.input(|i| i.viewport().monitor_size)) != self.preferences.size(None) {
                 self.preferences.resize(ctx);
@@ -647,6 +643,17 @@ impl eframe::App for App {
         for action in actions {
             self.apply(ctx, action);
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
 }
 

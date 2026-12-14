@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{Context, Theme, Vec2, ViewportCommand, vec2};
+use egui::{Context, Theme, Vec2, ViewportCommand, vec2};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

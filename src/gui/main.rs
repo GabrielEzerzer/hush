@@ -7,6 +7,7 @@ mod app;
 mod instance;
 mod look;
 mod preferences;
+mod software;
 mod window;
 
 use std::ffi::OsString;
@@ -17,13 +18,14 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui;
 #[cfg(not(windows))]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 #[cfg(not(windows))]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::app::{App, Shared};
+#[cfg(not(windows))]
+use crate::app::App;
+use crate::app::Shared;
 use crate::instance::{Claim, Instance};
 
 const CMD_SHOW: u8 = b's';
@@ -293,6 +295,18 @@ fn spawn_control_reader(port: u16, shared: Arc<Shared>) {
     });
 }
 
+#[cfg(windows)]
+fn run_window(
+    home: Result<PathBuf, String>,
+    hidden: bool,
+    exit_on_hide: bool,
+    control_port: Option<u16>,
+    instance: Option<Instance>,
+) -> ExitCode {
+    software::win::run(home, hidden, exit_on_hide, control_port, instance)
+}
+
+#[cfg(not(windows))]
 fn run_window(
     home: Result<PathBuf, String>,
     hidden: bool,
@@ -330,7 +344,6 @@ fn run_window(
             if let Some(port) = control_port {
                 spawn_control_reader(port, shared.clone());
             }
-            #[cfg(not(windows))]
             let hotkey = if exit_on_hide {
                 None
             } else {
@@ -352,7 +365,6 @@ fn run_window(
             });
             Ok(Box::new(Resident {
                 app: App::new(shared, home, preferences, exit_on_hide),
-                #[cfg(not(windows))]
                 _hotkey: hotkey,
                 _lock: lock,
             }))
@@ -365,13 +377,14 @@ fn run_window(
     }
 }
 
+#[cfg(not(windows))]
 struct Resident {
     app: App,
-    #[cfg(not(windows))]
     _hotkey: Option<GlobalHotKeyManager>,
     _lock: Option<std::fs::File>,
 }
 
+#[cfg(not(windows))]
 impl eframe::App for Resident {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         self.app.clear_color(visuals)
