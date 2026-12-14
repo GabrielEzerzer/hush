@@ -261,7 +261,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let _ = vault.record_use(&project, &env, [name.as_str()]);
             drop(vault);
             let board = clip::put(&value)?;
-            eprintln!("{}", clip::READY);
+            let _ = writeln!(io::stderr(), "{}", clip::READY);
             clip::hold(board, &value);
         }
         Cmd::List => {

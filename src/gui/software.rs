@@ -1507,8 +1507,7 @@ pub mod win {
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: GetWindowLongPtrW reads the user data of the window this procedure was called for.
         let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
-        // SAFETY: the pointer is null or the Slot that run() keeps alive until it clears GWLP_USERDATA, and only
-        // shared references to it are ever made.
+        // SAFETY: null, or the Slot run() keeps alive until it clears GWLP_USERDATA; only shared refs are made.
         if let Some(slot) = unsafe { slot.as_ref() } {
             match slot.window.try_borrow_mut() {
                 Ok(mut window) => {
@@ -1705,8 +1704,7 @@ pub mod win {
                     .clamp(1, u32::MAX as u128) as u32
             });
             let handles: &[HANDLE] = control_handles.as_ref().map_or(&[], |c| c.raw.as_slice());
-            // SAFETY: handles holds open handles owned by control_handles, or is empty, in which case the pointer
-            // is never read.
+            // SAFETY: open handles owned by control_handles, or an empty slice that is never read.
             let wait = unsafe {
                 MsgWaitForMultipleObjectsEx(
                     handles.len() as u32,
