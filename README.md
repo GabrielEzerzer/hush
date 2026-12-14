@@ -11,7 +11,7 @@ hush keeps every project's secrets in one encrypted vault outside your repos and
 - **One vault for every project.** Each project has its own environments, such as `dev` and `prod`. A repo commits a one-line `hush.toml` that names its project, so every checkout and worktree finds the same secrets.
 - **No `.env` files.** `hush run -- npm run dev` starts the app with its secrets as environment variables. `hush import .env.local` moves an existing file into the vault.
 - **Safe with coding agents.** An agent can list names, run the app and copy a value without seeing it. In Claude Code's shells hush refuses to print values.
-- **A guard on production.** hush won't read an environment whose name starts with `prod` unless you pass `--allow-prod`, so a test or seed script can't pick up production credentials by accident.
+- **A guard on production.** The `hush` command won't read an environment whose name starts with `prod` unless you pass `--allow-prod`, so a test or seed script can't pick up production credentials by accident.
 - **A clipboard that cleans up.** `hush copy` keeps the value out of clipboard history and clears it after 30 s.
 - **A desktop window.** Ctrl+Alt+H opens a search over every project and secret, where you can show, copy or add a value without a terminal.
 - **Windows, macOS and Linux.** The key lives in the OS keychain, and a recovery key restores it on a new machine.
