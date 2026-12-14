@@ -10,7 +10,8 @@ repository = "https://github.com/GabrielEzerzer/hush"
 readme = "README.md"
 keywords = ["secrets", "dotenv", "vault", "cli", "encryption"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
-include = ["/src/**/*", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src/**/*", "/setup/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+build = "setup/build.rs"
 
 [lib]
 path = "src/lib.rs"
@@ -89,3 +90,8 @@ winit = { version = "0.30", optional = true, default-features = false, features 
 assert_cmd = "2"
 predicates = "3"
 proptest = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
