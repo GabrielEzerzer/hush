@@ -17,6 +17,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=hush-gui=delayimp.lib");
         println!("cargo:rustc-link-arg-bin=hush-gui=/IGNORE:4199");
         for dll in [
+            "advapi32.dll",
+            "bcrypt.dll",
+            "bcryptprimitives.dll",
             "combase.dll",
             "dwmapi.dll",
             "gdi32.dll",

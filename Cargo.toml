@@ -27,15 +27,16 @@ required-features = ["gui"]
 
 [features]
 gui = [
+    "dep:accesskit_windows",
     "dep:eframe",
     "dep:egui",
-    "dep:egui-winit",
     "dep:global-hotkey",
-    "dep:raw-window-handle",
     "dep:winit",
     "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_System_LibraryLoader",
     "windows-sys/Win32_System_Memory",
     "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_UI_HiDpi",
     "windows-sys/Win32_UI_Input_KeyboardAndMouse",
     "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
@@ -80,11 +81,9 @@ version = "3.6"
 features = ["sync-secret-service", "crypto-rust", "vendored"]
 
 [target.'cfg(windows)'.dependencies]
+accesskit_windows = { version = "0.29.2", optional = true }
 ctrlc = "3"
-egui-winit = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "bytemuck"] }
-raw-window-handle = { version = "0.6", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
-winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
 
 [dev-dependencies]
 assert_cmd = "2"

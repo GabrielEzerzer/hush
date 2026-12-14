@@ -1,5 +1,5 @@
-//! Software rasteriser and Win32 layered-window runner for the egui window. Draws egui meshes straight into a 32-bit
-//! premultiplied BGRA DIB section and presents it with UpdateLayeredWindow, avoiding the OpenGL driver stack.
+//! Software rasteriser and native Win32 layered-window runner for the egui window. Draws egui meshes into a 32-bit
+//! premultiplied BGRA DIB section and presents dirty regions with UpdateLayeredWindowIndirect.
 
 use std::collections::BTreeMap;
 
@@ -533,29 +533,43 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
 pub mod win {
     use std::path::PathBuf;
     use std::process::ExitCode;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use egui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
     use egui::epaint::{ClippedPrimitive, Mesh, Primitive};
-    use egui::{OutputCommand, Rect, ViewportCommand, ViewportId, ViewportInfo};
-    use egui_winit::accesskit_winit;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+    use egui::{
+        CursorIcon, Event, Key, Modifiers, MouseWheelUnit, OutputCommand, PointerButton, Pos2, RawInput, Rect, Vec2,
+        ViewportCommand, ViewportId, ViewportInfo, pos2, vec2,
+    };
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
+        VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongW, SW_SHOW, SetForegroundWindow, SetWindowLongW, ShowWindow, ULW_ALPHA,
-        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
+        GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, LoadCursorW, MSG,
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+        QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETOBJECT,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
-    use winit::application::ApplicationHandler;
-    use winit::dpi::{LogicalSize, PhysicalPosition};
-    use winit::event::{ElementState, StartCause, WindowEvent};
-    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-    use winit::keyboard::{KeyCode, PhysicalKey};
-    use winit::platform::windows::WindowAttributesExtWindows;
-    use winit::window::{Window, WindowId, WindowLevel};
 
     use crate::app::{App, Shared};
     use crate::instance::Instance;
@@ -563,16 +577,10 @@ pub mod win {
     use crate::software::Rasterizer;
     use crate::{look, spawn_control_reader, window};
 
-    enum UserEvent {
-        Repaint { delay: Duration, pass: u64 },
-        AccessKit(accesskit_winit::Event),
-    }
-
-    impl From<accesskit_winit::Event> for UserEvent {
-        fn from(event: accesskit_winit::Event) -> Self {
-            Self::AccessKit(event)
-        }
-    }
+    const WM_APP_REPAINT: u32 = WM_APP + 2;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const UIA_ROOT_OBJECT_ID: i32 = -25;
+    const OBJID_CLIENT: i32 = -4;
 
     struct Surface {
         dc: HDC,
@@ -667,7 +675,7 @@ pub mod win {
                 dwFlags: ULW_ALPHA,
                 prcDirty: dirty_rect.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             };
-            // SAFETY: hwnd is this process's layered window and info points to stack values valid for the call.
+            // SAFETY: hwnd is this process's layered window and info points to valid stack values.
             unsafe {
                 UpdateLayeredWindowIndirect(hwnd, &info);
             }
@@ -682,6 +690,35 @@ pub mod win {
                 DeleteObject(self.bitmap as HGDIOBJ);
                 DeleteDC(self.dc);
             }
+        }
+    }
+
+    struct PendingActions {
+        hwnd: isize,
+        alive: Arc<AtomicBool>,
+        queue: Arc<Mutex<Vec<ActionRequest>>>,
+    }
+
+    impl ActionHandler for PendingActions {
+        fn do_action(&mut self, request: ActionRequest) {
+            if !self.alive.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(mut q) = self.queue.lock() {
+                q.push(request);
+            }
+            // SAFETY: posts a wake notification to this process's live window handle.
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_REPAINT, 0, 0);
+            }
+        }
+    }
+
+    struct DeferredActivation;
+
+    impl ActivationHandler for DeferredActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            None
         }
     }
 
@@ -787,31 +824,164 @@ pub mod win {
         }
     }
 
-    struct Runner {
-        home: Option<Result<PathBuf, String>>,
-        preferences: Preferences,
-        hidden: bool,
-        exit_on_hide: bool,
-        control_port: Option<u16>,
-        instance: Option<Instance>,
-        proxy: EventLoopProxy<UserEvent>,
-        state: Option<ActiveWindow>,
+    fn current_modifiers() -> Modifiers {
+        let down = |vk: u16| -> bool {
+            // SAFETY: GetKeyState takes a virtual key code and no pointers.
+            unsafe { (GetKeyState(i32::from(vk)) as u16) & 0x8000 != 0 }
+        };
+        let ctrl = down(VK_CONTROL);
+        Modifiers {
+            alt: down(VK_MENU),
+            ctrl,
+            shift: down(VK_SHIFT),
+            mac_cmd: false,
+            command: ctrl,
+        }
+    }
+
+    fn map_vk(vk: u16) -> Option<Key> {
+        Some(match vk {
+            VK_DOWN => Key::ArrowDown,
+            VK_LEFT => Key::ArrowLeft,
+            VK_RIGHT => Key::ArrowRight,
+            VK_UP => Key::ArrowUp,
+            VK_ESCAPE => Key::Escape,
+            VK_TAB => Key::Tab,
+            VK_BACK => Key::Backspace,
+            VK_RETURN => Key::Enter,
+            VK_SPACE => Key::Space,
+            VK_DELETE => Key::Delete,
+            VK_HOME => Key::Home,
+            VK_END => Key::End,
+            VK_PRIOR => Key::PageUp,
+            VK_NEXT => Key::PageDown,
+            0x30 => Key::Num0,
+            0x31 => Key::Num1,
+            0x32 => Key::Num2,
+            0x33 => Key::Num3,
+            0x34 => Key::Num4,
+            0x35 => Key::Num5,
+            0x36 => Key::Num6,
+            0x37 => Key::Num7,
+            0x38 => Key::Num8,
+            0x39 => Key::Num9,
+            0x41 => Key::A,
+            0x42 => Key::B,
+            0x43 => Key::C,
+            0x44 => Key::D,
+            0x45 => Key::E,
+            0x46 => Key::F,
+            0x47 => Key::G,
+            0x48 => Key::H,
+            0x49 => Key::I,
+            0x4A => Key::J,
+            0x4B => Key::K,
+            0x4C => Key::L,
+            0x4D => Key::M,
+            0x4E => Key::N,
+            0x4F => Key::O,
+            0x50 => Key::P,
+            0x51 => Key::Q,
+            0x52 => Key::R,
+            0x53 => Key::S,
+            0x54 => Key::T,
+            0x55 => Key::U,
+            0x56 => Key::V,
+            0x57 => Key::W,
+            0x58 => Key::X,
+            0x59 => Key::Y,
+            0x5A => Key::Z,
+            _ => return None,
+        })
+    }
+
+    fn point_from_lparam(lparam: LPARAM, ppp: f32) -> Pos2 {
+        let x = (lparam & 0xffff) as i16 as f32 / ppp;
+        let y = ((lparam >> 16) & 0xffff) as i16 as f32 / ppp;
+        pos2(x, y)
+    }
+
+    fn monitor_rect_for_window(hwnd: HWND) -> RECT {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dwFlags: 0,
+        };
+        // SAFETY: MonitorFromWindow and GetMonitorInfoW read the monitor rect into our initialized struct.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !monitor.is_null() {
+                GetMonitorInfoW(monitor, &mut info);
+            }
+        }
+        info.rcMonitor
+    }
+
+    fn cursor_monitor_rect() -> RECT {
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dwFlags: 0,
+        };
+        // SAFETY: Win32 monitor query into initialized stack structs.
+        unsafe {
+            GetCursorPos(&mut pt);
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !monitor.is_null() {
+                GetMonitorInfoW(monitor, &mut info);
+            }
+        }
+        info.rcMonitor
     }
 
     struct ActiveWindow {
-        window: Arc<Window>,
         hwnd: HWND,
         egui_ctx: egui::Context,
-        egui_winit: egui_winit::State,
-        viewport_info: ViewportInfo,
         app: App,
         rasterizer: Rasterizer,
         surface: Option<Surface>,
         prev_primitives: Vec<ClippedPrimitive>,
         prev_ppp: f32,
+        width_px: u32,
+        height_px: u32,
+        ppp: f32,
+        focused: bool,
+        tracking_mouse: bool,
+        high_surrogate: Option<u16>,
+        events: Vec<Event>,
+        cursor_icon: CursorIcon,
+        start: Instant,
         last_paint: Instant,
         next_repaint: Option<Instant>,
+        needs_paint: bool,
         revealed_once: bool,
+        accesskit: Option<accesskit_windows::Adapter>,
+        ak_actions: Arc<Mutex<Vec<ActionRequest>>>,
+        alive: Arc<AtomicBool>,
+        in_paint: Arc<AtomicBool>,
         _lock: Option<std::fs::File>,
     }
 
@@ -821,7 +991,7 @@ pub mod win {
                 let target = self.last_paint + Duration::from_millis(16);
                 if Instant::now() >= target {
                     self.next_repaint = None;
-                    self.window.request_redraw();
+                    self.needs_paint = true;
                 } else {
                     self.next_repaint = Some(self.next_repaint.map_or(target, |old| old.min(target)));
                 }
@@ -831,42 +1001,93 @@ pub mod win {
             }
         }
 
-        fn paint(&mut self, event_loop: &ActiveEventLoop) {
+        fn viewport_info(&self) -> ViewportInfo {
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: self.width_px as i32,
+                bottom: self.height_px as i32,
+            };
+            // SAFETY: GetWindowRect writes the bounds of our own window into wr.
+            unsafe {
+                GetWindowRect(self.hwnd, &mut wr);
+            }
+            let mon = monitor_rect_for_window(self.hwnd);
+            let outer = Rect::from_min_max(
+                pos2(wr.left as f32 / self.ppp, wr.top as f32 / self.ppp),
+                pos2(wr.right as f32 / self.ppp, wr.bottom as f32 / self.ppp),
+            );
+            ViewportInfo {
+                focused: Some(self.focused),
+                native_pixels_per_point: Some(self.ppp),
+                monitor_size: Some(vec2(
+                    (mon.right - mon.left) as f32 / self.ppp,
+                    (mon.bottom - mon.top) as f32 / self.ppp,
+                )),
+                outer_rect: Some(outer),
+                inner_rect: Some(outer),
+                ..Default::default()
+            }
+        }
+
+        fn paint(&mut self) {
             self.last_paint = Instant::now();
             self.next_repaint = None;
-            egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
-            let mut raw_input = self.egui_winit.take_egui_input(&self.window);
-            raw_input.viewports = [(ViewportId::ROOT, self.viewport_info.clone())].into_iter().collect();
+            self.needs_paint = false;
 
-            let mut full_output = self.egui_ctx.run(raw_input, |ctx| {
-                self.app.update_ui(ctx);
-            });
-
-            self.viewport_info.events.clear();
-            for cmd in &full_output.platform_output.commands {
-                if let OutputCommand::CopyText(text) = cmd {
-                    write_clipboard_text(text.clone());
+            if let Ok(mut pending) = self.ak_actions.lock() {
+                for req in pending.drain(..) {
+                    self.events.push(Event::AccessKitActionRequest(req));
                 }
             }
-            full_output
-                .platform_output
-                .commands
-                .retain(|c| !matches!(c, OutputCommand::CopyText(_)));
-            self.egui_winit
-                .handle_platform_output(&self.window, full_output.platform_output);
+
+            let info = self.viewport_info();
+            let screen = Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.width_px as f32 / self.ppp, self.height_px as f32 / self.ppp),
+            );
+            let raw_input = RawInput {
+                screen_rect: Some(screen),
+                max_texture_side: Some(1024),
+                time: Some(self.start.elapsed().as_secs_f64()),
+                modifiers: current_modifiers(),
+                events: std::mem::take(&mut self.events),
+                focused: self.focused,
+                viewport_id: ViewportId::ROOT,
+                viewports: [(ViewportId::ROOT, info)].into_iter().collect(),
+                ..Default::default()
+            };
+
+            self.in_paint.store(true, Ordering::SeqCst);
+            let full_output = self.egui_ctx.run(raw_input, |ctx| {
+                self.app.update_ui(ctx);
+            });
+            self.in_paint.store(false, Ordering::SeqCst);
+
+            self.cursor_icon = full_output.platform_output.cursor_icon;
+            for cmd in full_output.platform_output.commands {
+                if let OutputCommand::CopyText(text) = cmd {
+                    write_clipboard_text(text);
+                }
+            }
+            if let Some(update) = full_output.platform_output.accesskit_update
+                && let Some(ak) = self.accesskit.as_mut()
+                && let Some(events) = ak.update_if_active(|| update)
+            {
+                events.raise();
+            }
 
             let textures_changed = !full_output.textures_delta.is_empty();
             if textures_changed {
                 self.rasterizer.apply_textures(&full_output.textures_delta);
             }
-            let size = self.window.inner_size();
-            if size.width > 0 && size.height > 0 {
+            if self.width_px > 0 && self.height_px > 0 {
                 let needs_new = self
                     .surface
                     .as_ref()
-                    .is_none_or(|s| s.width != size.width || s.height != size.height);
+                    .is_none_or(|s| s.width != self.width_px || s.height != self.height_px);
                 if needs_new {
-                    self.surface = Surface::new(size.width, size.height);
+                    self.surface = Surface::new(self.width_px, self.height_px);
                     self.prev_primitives.clear();
                 }
                 if let Some(surface) = self.surface.as_mut() {
@@ -880,8 +1101,8 @@ pub mod win {
                         self.rasterizer.paint(
                             &primitives,
                             full_output.pixels_per_point,
-                            size.width as usize,
-                            size.height as usize,
+                            self.width_px as usize,
+                            self.height_px as usize,
                             surface.pixels_mut(),
                         );
                         surface.present(self.hwnd, None);
@@ -889,14 +1110,14 @@ pub mod win {
                         &self.prev_primitives,
                         &primitives,
                         full_output.pixels_per_point,
-                        size.width as i32,
-                        size.height as i32,
+                        self.width_px as i32,
+                        self.height_px as i32,
                     ) {
                         self.rasterizer.paint_region(
                             &primitives,
                             full_output.pixels_per_point,
-                            size.width as usize,
-                            size.height as usize,
+                            self.width_px as usize,
+                            self.height_px as usize,
                             dirty,
                             surface.pixels_mut(),
                         );
@@ -909,36 +1130,42 @@ pub mod win {
 
             let mut should_close = false;
             if let Some(viewport_output) = full_output.viewport_output.get(&ViewportId::ROOT) {
-                let mut actions = Vec::new();
                 for cmd in &viewport_output.commands {
-                    if matches!(cmd, ViewportCommand::Close) {
-                        should_close = true;
-                    }
-                }
-                egui_winit::process_viewport_commands(
-                    &self.egui_ctx,
-                    &mut self.viewport_info,
-                    viewport_output.commands.iter().cloned(),
-                    &self.window,
-                    &mut actions,
-                );
-                for action in actions {
-                    match action {
-                        egui_winit::ActionRequested::Cut => {
-                            self.egui_winit.egui_input_mut().events.push(egui::Event::Cut);
-                        }
-                        egui_winit::ActionRequested::Copy => {
-                            self.egui_winit.egui_input_mut().events.push(egui::Event::Copy);
-                        }
-                        egui_winit::ActionRequested::Paste => {
-                            if let Some(contents) = read_clipboard_text() {
-                                self.egui_winit
-                                    .egui_input_mut()
-                                    .events
-                                    .push(egui::Event::Paste(contents));
+                    match cmd {
+                        ViewportCommand::Close => should_close = true,
+                        ViewportCommand::Visible(visible) => {
+                            // SAFETY: toggles visibility of this process's own window.
+                            unsafe {
+                                ShowWindow(self.hwnd, if *visible { SW_SHOW } else { SW_HIDE });
                             }
                         }
-                        egui_winit::ActionRequested::Screenshot(_) => {}
+                        ViewportCommand::Focus => {
+                            // SAFETY: focuses this process's own window.
+                            unsafe {
+                                SetForegroundWindow(self.hwnd);
+                                SetFocus(self.hwnd);
+                            }
+                        }
+                        ViewportCommand::InnerSize(size) => {
+                            self.resize_to(*size);
+                        }
+                        ViewportCommand::OuterPosition(pos) => {
+                            let x = (pos.x * self.ppp).round() as i32;
+                            let y = (pos.y * self.ppp).round() as i32;
+                            // SAFETY: repositions this process's own window.
+                            unsafe {
+                                SetWindowPos(
+                                    self.hwnd,
+                                    std::ptr::null_mut(),
+                                    x,
+                                    y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.schedule_repaint(viewport_output.repaint_delay);
@@ -946,189 +1173,298 @@ pub mod win {
 
             if !self.revealed_once {
                 self.revealed_once = true;
-                // SAFETY: hwnd is this process's own top-level layered window.
+                // SAFETY: reveals and focuses this process's own layered window after first paint.
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOW);
                     SetForegroundWindow(self.hwnd);
+                    SetFocus(self.hwnd);
                 }
-                self.window.focus_window();
             }
 
             if should_close {
-                event_loop.exit();
+                // SAFETY: terminates this thread's Win32 message loop cleanly.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+
+        fn resize_to(&mut self, size: Vec2) {
+            let w = (size.x * self.ppp).round().max(1.0) as u32;
+            let h = (size.y * self.ppp).round().max(1.0) as u32;
+            if w != self.width_px || h != self.height_px {
+                self.width_px = w;
+                self.height_px = h;
+                self.surface = None;
+                self.prev_primitives.clear();
+                self.needs_paint = true;
+                // SAFETY: resizes this process's own window.
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+
+        fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+            match msg {
+                WM_APP_REPAINT => {
+                    let delay_ms = wparam as u64;
+                    if delay_ms == 0 {
+                        self.needs_paint = true;
+                    } else {
+                        self.schedule_repaint(Duration::from_millis(delay_ms));
+                    }
+                    Some(0)
+                }
+                WM_CLOSE => {
+                    // SAFETY: exits the Win32 message loop cleanly.
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                    Some(0)
+                }
+                WM_SETFOCUS => {
+                    self.focused = true;
+                    self.events.push(Event::WindowFocused(true));
+                    if let Some(ak) = self.accesskit.as_mut()
+                        && let Some(ev) = ak.update_window_focus_state(true)
+                    {
+                        ev.raise();
+                    }
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_KILLFOCUS => {
+                    self.focused = false;
+                    self.events.push(Event::WindowFocused(false));
+                    if let Some(ak) = self.accesskit.as_mut()
+                        && let Some(ev) = ak.update_window_focus_state(false)
+                    {
+                        ev.raise();
+                    }
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_MOUSEMOVE => {
+                    if !self.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        // SAFETY: requests WM_MOUSELEAVE for our own window handle.
+                        unsafe {
+                            TrackMouseEvent(&mut tme);
+                        }
+                        self.tracking_mouse = true;
+                    }
+                    self.events
+                        .push(Event::PointerMoved(point_from_lparam(lparam, self.ppp)));
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_MOUSELEAVE => {
+                    self.tracking_mouse = false;
+                    self.events.push(Event::PointerGone);
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                    let (button, pressed) = match msg {
+                        WM_LBUTTONDOWN => (PointerButton::Primary, true),
+                        WM_LBUTTONUP => (PointerButton::Primary, false),
+                        WM_RBUTTONDOWN => (PointerButton::Secondary, true),
+                        WM_RBUTTONUP => (PointerButton::Secondary, false),
+                        WM_MBUTTONDOWN => (PointerButton::Middle, true),
+                        _ => (PointerButton::Middle, false),
+                    };
+                    // SAFETY: captures or releases mouse on our own window during button press.
+                    unsafe {
+                        if pressed {
+                            SetCapture(self.hwnd);
+                        } else {
+                            ReleaseCapture();
+                        }
+                    }
+                    self.events.push(Event::PointerButton {
+                        pos: point_from_lparam(lparam, self.ppp),
+                        button,
+                        pressed,
+                        modifiers: current_modifiers(),
+                    });
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    let delta = ((wparam >> 16) & 0xffff) as i16 as f32 / 120.0;
+                    let vec = if msg == WM_MOUSEWHEEL {
+                        vec2(0.0, delta)
+                    } else {
+                        vec2(-delta, 0.0)
+                    };
+                    self.events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec,
+                        modifiers: current_modifiers(),
+                    });
+                    self.needs_paint = true;
+                    Some(0)
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                    let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    let repeat = pressed && (lparam & (1 << 30)) != 0;
+                    let modifiers = current_modifiers();
+                    if let Some(key) = map_vk(wparam as u16) {
+                        if pressed && modifiers.ctrl && !modifiers.alt {
+                            match key {
+                                Key::C => {
+                                    self.events.push(Event::Copy);
+                                    self.needs_paint = true;
+                                    return Some(0);
+                                }
+                                Key::X => {
+                                    self.events.push(Event::Cut);
+                                    self.needs_paint = true;
+                                    return Some(0);
+                                }
+                                Key::V => {
+                                    if let Some(contents) = read_clipboard_text() {
+                                        self.events.push(Event::Paste(contents));
+                                        self.needs_paint = true;
+                                    }
+                                    return Some(0);
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.events.push(Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed,
+                            repeat,
+                            modifiers,
+                        });
+                        self.needs_paint = true;
+                    }
+                    Some(0)
+                }
+                WM_CHAR => {
+                    let code = wparam as u16;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        self.high_surrogate = Some(code);
+                        return Some(0);
+                    }
+                    let ch = if (0xDC00..=0xDFFF).contains(&code) {
+                        self.high_surrogate.take().and_then(|hi| {
+                            let cp = 0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(code) - 0xDC00);
+                            char::from_u32(cp)
+                        })
+                    } else {
+                        self.high_surrogate = None;
+                        char::from_u32(u32::from(code))
+                    };
+                    if let Some(ch) = ch
+                        && !ch.is_control()
+                    {
+                        let mods = current_modifiers();
+                        if !(mods.ctrl && !mods.alt) {
+                            self.events.push(Event::Text(ch.to_string()));
+                            self.needs_paint = true;
+                        }
+                    }
+                    Some(0)
+                }
+                WM_SETCURSOR => {
+                    if (lparam & 0xffff) as u32 == HTCLIENT {
+                        let cursor_id = match self.cursor_icon {
+                            CursorIcon::PointingHand => IDC_HAND,
+                            CursorIcon::Text => IDC_IBEAM,
+                            _ => IDC_ARROW,
+                        };
+                        // SAFETY: LoadCursorW with a standard system cursor resource and SetCursor.
+                        unsafe {
+                            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
+                        }
+                        return Some(1);
+                    }
+                    None
+                }
+                WM_DPICHANGED => {
+                    let dpi = (wparam & 0xffff) as u32;
+                    if dpi > 0 {
+                        self.ppp = dpi as f32 / 96.0;
+                        // SAFETY: lparam in WM_DPICHANGED points to the suggested RECT provided by Windows.
+                        let suggested = unsafe { &*(lparam as *const RECT) };
+                        self.width_px = (suggested.right - suggested.left).max(1) as u32;
+                        self.height_px = (suggested.bottom - suggested.top).max(1) as u32;
+                        self.surface = None;
+                        self.prev_primitives.clear();
+                        // SAFETY: updates our window bounds to match the new DPI rect.
+                        unsafe {
+                            SetWindowPos(
+                                self.hwnd,
+                                std::ptr::null_mut(),
+                                suggested.left,
+                                suggested.top,
+                                self.width_px as i32,
+                                self.height_px as i32,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        self.needs_paint = true;
+                    }
+                    Some(0)
+                }
+                WM_GETOBJECT => {
+                    let objid = lparam as i32;
+                    if objid != UIA_ROOT_OBJECT_ID && objid != OBJID_CLIENT {
+                        return None;
+                    }
+                    let adapter = self.accesskit.get_or_insert_with(|| {
+                        let handler = PendingActions {
+                            hwnd: self.hwnd as isize,
+                            alive: self.alive.clone(),
+                            queue: self.ak_actions.clone(),
+                        };
+                        accesskit_windows::Adapter::new(accesskit_windows::HWND(self.hwnd), self.focused, handler)
+                    });
+                    self.egui_ctx.enable_accesskit();
+                    self.needs_paint = true;
+                    let mut activation = DeferredActivation;
+                    let result = adapter.handle_wm_getobject(
+                        accesskit_windows::WPARAM(wparam),
+                        accesskit_windows::LPARAM(lparam),
+                        &mut activation,
+                    )?;
+                    let lres: accesskit_windows::LRESULT = result.into();
+                    Some(lres.0)
+                }
+                _ => None,
             }
         }
     }
 
-    impl ApplicationHandler<UserEvent> for Runner {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.state.is_some() {
-                return;
-            }
-            let size = self.preferences.size(None);
-            let attrs = Window::default_attributes()
-                .with_title("hush")
-                .with_inner_size(LogicalSize::new(size.x, size.y))
-                .with_resizable(false)
-                .with_decorations(false)
-                .with_transparent(false)
-                .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_drag_and_drop(false)
-                .with_visible(false);
-            let Ok(window) = event_loop.create_window(attrs) else {
-                event_loop.exit();
-                return;
-            };
-            let window = Arc::new(window);
-            if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-                let mpos = monitor.position();
-                let msize = monitor.size();
-                let wsize = window.outer_size();
-                let x = mpos.x + (msize.width as i32 - wsize.width as i32) / 2;
-                let y = mpos.y + (msize.height as i32 - wsize.height as i32) / 2;
-                window.set_outer_position(PhysicalPosition::new(x, y));
-            }
-            let hwnd = match window.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as HWND,
-                _ => std::ptr::null_mut(),
-            };
-            if !hwnd.is_null() {
-                // SAFETY: sets WS_EX_LAYERED for per-pixel alpha and WS_EX_TOOLWINDOW to hide from the taskbar.
-                unsafe {
-                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED | WS_EX_TOOLWINDOW) as i32);
-                }
-            }
-
-            let egui_ctx = egui::Context::default();
-            egui_ctx.set_theme(self.preferences.theme());
-            look::install_fonts(&egui_ctx);
-            look::install_style(&egui_ctx);
-            let repaint_proxy = self.proxy.clone();
-            egui_ctx.set_request_repaint_callback(move |info| {
-                let _ = repaint_proxy.send_event(UserEvent::Repaint {
-                    delay: info.delay,
-                    pass: info.current_cumulative_pass_nr,
-                });
-            });
-
-            let mut egui_winit = egui_winit::State::new(
-                egui_ctx.clone(),
-                ViewportId::ROOT,
-                event_loop,
-                Some(window.scale_factor() as f32),
-                window.theme(),
-                Some(1024),
-            );
-            egui_winit.init_accesskit(event_loop, &window, self.proxy.clone());
-
-            let shared = Shared::new(egui_ctx.clone(), window::Window::from_hwnd(hwnd as isize), !self.hidden);
-            if let Some(port) = self.control_port.take() {
-                spawn_control_reader(port, shared.clone());
-            }
-            let lock = self.instance.take().map(|i| {
-                let on_launch = shared.clone();
-                i.listen(move || on_launch.summon())
-            });
-            let home = self.home.take().unwrap_or_else(|| Err("missing vault path".into()));
-            let app = App::new(shared, home, self.preferences, self.exit_on_hide);
-
-            let mut active = ActiveWindow {
-                window,
-                hwnd,
-                egui_ctx,
-                egui_winit,
-                viewport_info: ViewportInfo::default(),
-                app,
-                rasterizer: Rasterizer::default(),
-                surface: None,
-                prev_primitives: Vec::new(),
-                prev_ppp: 0.0,
-                last_paint: Instant::now(),
-                next_repaint: None,
-                revealed_once: self.hidden,
-                _lock: lock,
-            };
-            active.paint(event_loop);
-            self.state = Some(active);
-        }
-
-        fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-            if let StartCause::ResumeTimeReached { .. } = cause
-                && let Some(state) = self.state.as_mut()
-                && state.next_repaint.take().is_some()
-            {
-                state.window.request_redraw();
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: GWLP_USERDATA stores the ActiveWindow pointer installed during run() until DestroyWindow.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ActiveWindow;
+        if !ptr.is_null() {
+            // SAFETY: ptr is valid for the duration of the message loop on this single UI thread.
+            let state = unsafe { &mut *ptr };
+            if let Some(res) = state.handle_message(msg, wparam, lparam) {
+                return res;
             }
         }
-
-        fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-            let Some(state) = self.state.as_mut() else {
-                return;
-            };
-            match event {
-                UserEvent::Repaint { delay, pass } => {
-                    let current = state.egui_ctx.cumulative_pass_nr_for(ViewportId::ROOT);
-                    if current == pass || current == pass + 1 {
-                        state.schedule_repaint(delay);
-                    }
-                }
-                UserEvent::AccessKit(ak) => match &ak.window_event {
-                    accesskit_winit::WindowEvent::InitialTreeRequested => {
-                        state.egui_ctx.enable_accesskit();
-                        state.paint(event_loop);
-                    }
-                    accesskit_winit::WindowEvent::ActionRequested(req) => {
-                        state.egui_winit.on_accesskit_action_request(req.clone());
-                        state.window.request_redraw();
-                    }
-                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {
-                        state.egui_ctx.disable_accesskit();
-                    }
-                },
-            }
-        }
-
-        fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-            let Some(state) = self.state.as_mut() else {
-                return;
-            };
-            match event {
-                WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::RedrawRequested => state.paint(event_loop),
-                WindowEvent::KeyboardInput {
-                    event: ref key_event, ..
-                } if key_event.state == ElementState::Pressed
-                    && matches!(key_event.physical_key, PhysicalKey::Code(KeyCode::KeyV))
-                    && state.egui_winit.egui_input().modifiers.ctrl
-                    && !state.egui_winit.egui_input().modifiers.alt =>
-                {
-                    if let Some(contents) = read_clipboard_text() {
-                        state
-                            .egui_winit
-                            .egui_input_mut()
-                            .events
-                            .push(egui::Event::Paste(contents));
-                        state.window.request_redraw();
-                    }
-                }
-                other => {
-                    let response = state.egui_winit.on_window_event(&state.window, &other);
-                    if response.repaint {
-                        state.window.request_redraw();
-                    }
-                }
-            }
-        }
-
-        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-            let flow = self
-                .state
-                .as_ref()
-                .and_then(|s| s.next_repaint)
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
-            event_loop.set_control_flow(flow);
-        }
+        // SAFETY: forwards unhandled messages to Win32 default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     pub fn run(
@@ -1138,25 +1474,193 @@ pub mod win {
         control_port: Option<u16>,
         instance: Option<Instance>,
     ) -> ExitCode {
-        let Ok(event_loop) = EventLoop::<UserEvent>::with_user_event().build() else {
-            return ExitCode::FAILURE;
-        };
-        let proxy = event_loop.create_proxy();
-        let mut runner = Runner {
-            home: Some(home),
-            preferences: Preferences::load(),
-            hidden,
-            exit_on_hide,
-            control_port,
-            instance,
-            proxy,
-            state: None,
-        };
-        if event_loop.run_app(&mut runner).is_ok() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
+        // SAFETY: enables per-monitor DPI awareness before any window is created.
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        let class_name: Vec<u16> = "hush_window\0".encode_utf16().collect();
+        let title: Vec<u16> = "hush\0".encode_utf16().collect();
+        // SAFETY: GetModuleHandleW(null) returns the current executable's HINSTANCE.
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        // SAFETY: registers our window class with valid UTF-16 name and wnd_proc.
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+
+        let preferences = Preferences::load();
+        let mon = cursor_monitor_rect();
+        let size = preferences.size(None);
+        let init_w = size.x.round() as i32;
+        let init_h = size.y.round() as i32;
+        let init_x = mon.left + (mon.right - mon.left - init_w) / 2;
+        let init_y = mon.top + (mon.bottom - mon.top - init_h) / 2;
+
+        // SAFETY: creates a top-level borderless layered tool window owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                init_x,
+                init_y,
+                init_w,
+                init_h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return ExitCode::FAILURE;
+        }
+
+        // SAFETY: GetDpiForWindow queries the monitor DPI for our newly created window.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let ppp = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let mon = monitor_rect_for_window(hwnd);
+        let mon_size = vec2((mon.right - mon.left) as f32 / ppp, (mon.bottom - mon.top) as f32 / ppp);
+        let logical = preferences.size(Some(mon_size));
+        let width_px = (logical.x * ppp).round().max(1.0) as u32;
+        let height_px = (logical.y * ppp).round().max(1.0) as u32;
+        let x = mon.left + (mon.right - mon.left - width_px as i32) / 2;
+        let y = mon.top + (mon.bottom - mon.top - height_px as i32) / 2;
+        // SAFETY: centers and sizes our window in physical pixels before showing.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width_px as i32,
+                height_px as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        let egui_ctx = egui::Context::default();
+        egui_ctx.set_theme(preferences.theme());
+        look::install_fonts(&egui_ctx);
+        look::install_style(&egui_ctx);
+        let hwnd_raw = hwnd as isize;
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_cb = alive.clone();
+        let in_paint = Arc::new(AtomicBool::new(false));
+        let in_paint_cb = in_paint.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            if in_paint_cb.load(Ordering::SeqCst) || !alive_cb.load(Ordering::SeqCst) {
+                return;
+            }
+            let ms = info.delay.as_millis().min(u32::MAX as u128) as usize;
+            // SAFETY: posts a repaint notification to this process's live window handle from any thread.
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REPAINT, ms, 0);
+            }
+        });
+
+        let shared = Shared::new(egui_ctx.clone(), window::Window::from_hwnd(hwnd_raw), !hidden);
+        if let Some(port) = control_port {
+            spawn_control_reader(port, shared.clone());
+        }
+        let lock = instance.map(|i| {
+            let on_launch = shared.clone();
+            i.listen(move || on_launch.summon())
+        });
+        let app = App::new(shared, home, preferences, exit_on_hide);
+
+        let mut active = Box::new(ActiveWindow {
+            hwnd,
+            egui_ctx,
+            app,
+            rasterizer: Rasterizer::default(),
+            surface: None,
+            prev_primitives: Vec::new(),
+            prev_ppp: 0.0,
+            width_px,
+            height_px,
+            ppp,
+            focused: false,
+            tracking_mouse: false,
+            high_surrogate: None,
+            events: Vec::new(),
+            cursor_icon: CursorIcon::Default,
+            start: Instant::now(),
+            last_paint: Instant::now(),
+            next_repaint: None,
+            needs_paint: true,
+            revealed_once: hidden,
+            accesskit: None,
+            ak_actions: Arc::new(Mutex::new(Vec::new())),
+            alive: alive.clone(),
+            in_paint,
+            _lock: lock,
+        });
+
+        let active_ptr: *mut ActiveWindow = &mut *active;
+        // SAFETY: stores active_ptr in GWLP_USERDATA; cleared before active is dropped.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, active_ptr as isize);
+        }
+
+        active.paint();
+
+        // SAFETY: MSG is a plain Win32 POD struct whose zero representation is valid.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        let mut quit = false;
+        while !quit {
+            // SAFETY: drains all pending Win32 messages for this thread.
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                // SAFETY: translates and dispatches the message retrieved by PeekMessageW.
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if quit {
+                break;
+            }
+            let due = active.next_repaint.is_some_and(|t| Instant::now() >= t);
+            if active.needs_paint || due {
+                active.paint();
+                continue;
+            }
+            let timeout = active.next_repaint.map_or(INFINITE, |t| {
+                t.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, u32::MAX as u128) as u32
+            });
+            // SAFETY: blocks in kernel until a message arrives or next_repaint is due.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+
+        alive.store(false, Ordering::SeqCst);
+        // SAFETY: detaches active_ptr before destroying hwnd and dropping active.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
+        ExitCode::SUCCESS
     }
 }
 
