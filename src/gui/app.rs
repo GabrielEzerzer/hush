@@ -1334,14 +1334,20 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 let mut job = LayoutJob::simple(name.clone(), look::key(s(16.0, 18.0)), c.ink, text_width);
                 job.wrap.break_anywhere = true;
                 let key = ui.painter().layout_job(job);
+                let key_height = s(73.0, 86.0).max(key.size().y + 18.0);
                 let value = revealed.map(|value| {
-                    ui.painter()
-                        .layout(value.to_string(), look::mono(14.0), c.dim, text_width)
+                    ui.painter().layout(
+                        value.to_string(),
+                        look::mono(14.0),
+                        c.dim,
+                        ui.available_width() - 2.0 * padding,
+                    )
                 });
-                let height = key.size().y + value.as_ref().map_or(0.0, |v| v.size().y + 6.0);
-                let (row, _) = full_width(ui, s(73.0, 86.0).max(height + 18.0), Sense::hover());
+                let height = key_height + value.as_ref().map_or(0.0, |v| v.size().y + 9.0);
+                let (row, _) = full_width(ui, height, Sense::hover());
+                let key_row = Rect::from_min_size(row.min, vec2(row.width(), key_height));
                 if selected && opening {
-                    ui.scroll_to_rect(row, Some(Align::Center));
+                    ui.scroll_to_rect(key_row, Some(Align::Center));
                 }
                 if selected {
                     row_fill(ui, row, true, 0.0);
@@ -1349,13 +1355,13 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                     divider(ui, row);
                 }
                 previous_selected = selected;
-                let copy = right_square(row, side, padding);
-                let show = right_square(row, 44.0, padding + side + gap);
-                let pos = pos2(row.left() + padding, row.center().y - height / 2.0);
-                let clip = ui.painter_at(Rect::from_min_size(pos, vec2(text_width, height)));
+                let copy = right_square(key_row, side, padding);
+                let show = right_square(key_row, 44.0, padding + side + gap);
+                let pos = pos2(row.left() + padding, key_row.center().y - key.size().y / 2.0);
+                let clip = ui.painter_at(row);
                 clip.galley(pos, key, c.ink);
                 if let Some(value) = value {
-                    clip.galley(pos2(pos.x, pos.y + height - value.size().y), value, c.dim);
+                    clip.galley(pos2(pos.x, key_row.bottom()), value, c.dim);
                 }
                 if eye(ui, show, name, revealed.is_some()) {
                     actions.push(Action::Reveal(name.clone()));
@@ -1859,6 +1865,25 @@ mod tests {
         let (text, clip) = bounds(value);
         assert!(text.top() > bounds("TOKEN").0.bottom());
         assert!(clip.contains_rect(text));
+    }
+
+    #[test]
+    fn revealing_a_long_value_keeps_hide_and_copy_beside_the_key() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
+        let buttons =
+            |ctx: &egui::Context| ["eye", "copy"].map(|id| ctx.read_response(Id::new((id, "TOKEN"))).map(|r| r.rect));
+        view.revealed.clear();
+        project_frame(&ctx, &mut view, vec![]);
+        let before = buttons(&ctx);
+        assert!(before.iter().all(Option::is_some));
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        view.revealed
+            .insert("TOKEN".into(), Zeroizing::new("line\n".repeat(100)));
+        project_frame(&ctx, &mut view, vec![]);
+        assert_eq!(buttons(&ctx), before);
     }
 
     #[test]
