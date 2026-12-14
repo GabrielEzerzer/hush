@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-const TOP_LEVEL_FOLDERS: &[&str] = &[".github", "docs-assets", "harness", "setup", "src", "tests"];
+const TOP_LEVEL_FOLDERS: &[&str] = &[".github", "docs", "docs-assets", "harness", "setup", "src", "tests"];
 const TOP_LEVEL_FILES: &[&str] = &[
     ".gitattributes",
     ".gitignore",
