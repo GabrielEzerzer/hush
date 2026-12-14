@@ -1,4 +1,5 @@
-//! Delay-loads optional Windows system DLLs on MSVC so resident and CLI processes never map unused GUI, COM or UIA libraries.
+//! Delay-loads optional Windows system DLLs on MSVC so resident and CLI processes skip unused GUI, COM and UIA
+//! libraries.
 
 fn main() {
     println!("cargo:rerun-if-changed=setup/build.rs");

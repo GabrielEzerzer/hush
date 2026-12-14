@@ -547,7 +547,7 @@ pub mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongW, SW_SHOW, SetForegroundWindow, SetWindowLongW, ShowWindow, ULW_ALPHA,
-        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WS_EX_LAYERED,
+        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     };
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -973,7 +973,6 @@ pub mod win {
                 .with_decorations(false)
                 .with_transparent(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_skip_taskbar(true)
                 .with_drag_and_drop(false)
                 .with_visible(false);
             let Ok(window) = event_loop.create_window(attrs) else {
@@ -994,10 +993,10 @@ pub mod win {
                 _ => std::ptr::null_mut(),
             };
             if !hwnd.is_null() {
-                // SAFETY: sets WS_EX_LAYERED on our own top-level window for UpdateLayeredWindow alpha.
+                // SAFETY: sets WS_EX_LAYERED for per-pixel alpha and WS_EX_TOOLWINDOW to hide from the taskbar.
                 unsafe {
                     let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED | WS_EX_TOOLWINDOW) as i32);
                 }
             }
 
