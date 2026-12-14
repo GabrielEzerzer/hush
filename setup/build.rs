@@ -29,6 +29,7 @@ fn main() {
             "shell32.dll",
             "uiautomationcore.dll",
             "uxtheme.dll",
+            "ws2_32.dll",
         ] {
             println!("cargo:rustc-link-arg-bin=hush-gui=/DELAYLOAD:{dll}");
         }

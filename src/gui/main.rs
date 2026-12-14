@@ -11,11 +11,18 @@ mod software;
 mod window;
 
 use std::ffi::OsString;
+#[cfg(not(windows))]
 use std::io::{Read, Write};
+#[cfg(not(windows))]
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(not(windows))]
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::ExitCode;
+#[cfg(any(windows, target_os = "linux"))]
+use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::time::Duration;
 
 #[cfg(not(windows))]
@@ -24,19 +31,22 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 #[cfg(not(windows))]
-use crate::app::App;
-use crate::app::Shared;
+use crate::app::{App, Shared};
 use crate::instance::{Claim, Instance};
 
+#[cfg(any(windows, target_os = "linux"))]
 const CMD_SHOW: u8 = b's';
+#[cfg(any(windows, target_os = "linux"))]
 const CMD_HIDE: u8 = b'h';
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--window") {
-        let control = parse_control_port(&args);
         let home = hushvault::vault::home().map_err(|e| format!("{e:#}"));
-        return run_window(home, false, true, control, None);
+        #[cfg(windows)]
+        return software::win::run(home, false, true, parse_win_control(&args), None);
+        #[cfg(not(windows))]
+        return run_window(home, false, true, parse_control_port(&args), None);
     }
 
     let hidden = args.iter().any(|a| a == "--hidden");
@@ -58,22 +68,127 @@ fn main() -> ExitCode {
         return run_resident(instance, hidden);
     }
 
+    #[cfg(windows)]
+    return software::win::run(home, hidden, false, None, instance);
+    #[cfg(not(windows))]
     run_window(home, hidden, false, None, instance)
 }
 
+#[cfg(windows)]
+fn parse_win_control(args: &[OsString]) -> Option<(String, u32)> {
+    let cpos = args.iter().position(|a| a == "--control")?;
+    let prefix = args.get(cpos + 1)?.to_str()?.to_owned();
+    let ppos = args.iter().position(|a| a == "--parent")?;
+    let parent = args.get(ppos + 1)?.to_str()?.parse().ok()?;
+    Some((prefix, parent))
+}
+
+#[cfg(not(windows))]
 fn parse_control_port(args: &[OsString]) -> Option<u16> {
     let pos = args.iter().position(|a| a == "--control")?;
     args.get(pos + 1)?.to_str()?.parse().ok()
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
+struct ManagedChild {
+    child: Child,
+    show_event: windows_sys::Win32::Foundation::HANDLE,
+    hide_event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ManagedChild {
+    fn spawn() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!("Local\\hush-gui-{pid}-{seq}");
+        let show_name: Vec<u16> = format!("{prefix}-s\0").encode_utf16().collect();
+        let hide_name: Vec<u16> = format!("{prefix}-h\0").encode_utf16().collect();
+        // SAFETY: CreateEventW creates auto-reset named events with valid UTF-16 names.
+        let show_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, show_name.as_ptr()) };
+        if show_event.is_null() {
+            return None;
+        }
+        // SAFETY: CreateEventW creates auto-reset named events with valid UTF-16 names.
+        let hide_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, hide_name.as_ptr()) };
+        if hide_event.is_null() {
+            // SAFETY: show_event is a valid handle created above.
+            unsafe {
+                CloseHandle(show_event);
+            }
+            return None;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            // SAFETY: both event handles were created above.
+            unsafe {
+                CloseHandle(show_event);
+                CloseHandle(hide_event);
+            }
+            return None;
+        };
+        window::let_the_running_window_take_focus();
+        let Ok(child) = Command::new(exe)
+            .args(["--window", "--control", &prefix, "--parent", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            // SAFETY: both event handles were created above.
+            unsafe {
+                CloseHandle(show_event);
+                CloseHandle(hide_event);
+            }
+            return None;
+        };
+        Some(Self {
+            child,
+            show_event,
+            hide_event,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send(&mut self, cmd: u8) -> bool {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        let handle = if cmd == CMD_HIDE {
+            self.hide_event
+        } else {
+            self.show_event
+        };
+        // SAFETY: handle is an open Win32 event owned by self until Drop.
+        unsafe { SetEvent(handle) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: show_event and hide_event are valid handles owned by self.
+        unsafe {
+            CloseHandle(self.show_event);
+            CloseHandle(self.hide_event);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct ManagedChild {
     child: Child,
     listener: TcpListener,
     stream: Option<TcpStream>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl ManagedChild {
     fn spawn() -> Option<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
@@ -117,7 +232,7 @@ impl ManagedChild {
 #[cfg(any(windows, target_os = "linux"))]
 struct Supervisor {
     active: Option<ManagedChild>,
-    closing: Vec<Child>,
+    closing: Vec<ManagedChild>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -130,7 +245,7 @@ impl Supervisor {
     }
 
     fn reap(&mut self) {
-        self.closing.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        self.closing.retain_mut(ManagedChild::is_alive);
         if let Some(active) = self.active.as_mut()
             && !active.is_alive()
         {
@@ -146,7 +261,7 @@ impl Supervisor {
                 return;
             }
             if let Some(old) = self.active.take() {
-                self.closing.push(old.child);
+                self.closing.push(old);
             }
         }
         self.active = ManagedChild::spawn();
@@ -156,9 +271,7 @@ impl Supervisor {
         self.reap();
         if let Some(mut active) = self.active.take() {
             let _ = active.send(CMD_HIDE);
-            drop(active.stream);
-            drop(active.listener);
-            self.closing.push(active.child);
+            self.closing.push(active);
         } else {
             self.summon();
         }
@@ -270,6 +383,7 @@ fn run_resident(instance: Instance, hidden: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(not(windows))]
 fn spawn_control_reader(port: u16, shared: Arc<Shared>) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     std::thread::spawn(move || {
@@ -293,17 +407,6 @@ fn spawn_control_reader(port: u16, shared: Arc<Shared>) {
             }
         }
     });
-}
-
-#[cfg(windows)]
-fn run_window(
-    home: Result<PathBuf, String>,
-    hidden: bool,
-    exit_on_hide: bool,
-    control_port: Option<u16>,
-    instance: Option<Instance>,
-) -> ExitCode {
-    software::win::run(home, hidden, exit_on_hide, control_port, instance)
 }
 
 #[cfg(not(windows))]

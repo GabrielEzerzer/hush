@@ -543,14 +543,16 @@ pub mod win {
         CursorIcon, Event, Key, Modifiers, MouseWheelUnit, OutputCommand, PointerButton, Pos2, RawInput, Rect, Vec2,
         ViewportCommand, ViewportId, ViewportInfo, pos2, vec2,
     };
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
         CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::System::Threading::{INFINITE, OpenEventW, OpenProcess};
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
@@ -575,10 +577,56 @@ pub mod win {
     use crate::instance::Instance;
     use crate::preferences::Preferences;
     use crate::software::Rasterizer;
-    use crate::{look, spawn_control_reader, window};
+    use crate::{look, window};
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self exclusively owns this Win32 kernel handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ControlHandles {
+        _owned: Vec<OwnedHandle>,
+        raw: Vec<HANDLE>,
+    }
+
+    impl ControlHandles {
+        fn open(prefix: &str, parent_pid: u32) -> Option<Self> {
+            let show_name: Vec<u16> = format!("{prefix}-s\0").encode_utf16().collect();
+            let hide_name: Vec<u16> = format!("{prefix}-h\0").encode_utf16().collect();
+            // SAFETY: OpenEventW takes a valid UTF-16 event name and returns a handle or null.
+            let show = unsafe { OpenEventW(SYNCHRONIZE, 0, show_name.as_ptr()) };
+            if show.is_null() {
+                return None;
+            }
+            let show = OwnedHandle(show);
+            // SAFETY: OpenEventW takes a valid UTF-16 event name and returns a handle or null.
+            let hide = unsafe { OpenEventW(SYNCHRONIZE, 0, hide_name.as_ptr()) };
+            if hide.is_null() {
+                return None;
+            }
+            let hide = OwnedHandle(hide);
+            // SAFETY: OpenProcess with SYNCHRONIZE opens a waitable handle to the parent process.
+            let parent = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+            if parent.is_null() {
+                return None;
+            }
+            let owned = vec![show, hide, OwnedHandle(parent)];
+            let raw = vec![owned[0].0, owned[1].0, owned[2].0];
+            Some(Self { _owned: owned, raw })
+        }
+    }
 
     const WM_APP_REPAINT: u32 = WM_APP + 2;
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const UIA_ROOT_OBJECT_ID: i32 = -25;
     const OBJID_CLIENT: i32 = -4;
 
@@ -1471,7 +1519,7 @@ pub mod win {
         home: Result<PathBuf, String>,
         hidden: bool,
         exit_on_hide: bool,
-        control_port: Option<u16>,
+        control: Option<(String, u32)>,
         instance: Option<Instance>,
     ) -> ExitCode {
         // SAFETY: enables per-monitor DPI awareness before any window is created.
@@ -1574,14 +1622,22 @@ pub mod win {
         });
 
         let shared = Shared::new(egui_ctx.clone(), window::Window::from_hwnd(hwnd_raw), !hidden);
-        if let Some(port) = control_port {
-            spawn_control_reader(port, shared.clone());
-        }
+        let mut control_handles = if let Some((prefix, parent_pid)) = control {
+            match ControlHandles::open(&prefix, parent_pid) {
+                Some(handles) => Some(handles),
+                None => {
+                    shared.request_hide();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let lock = instance.map(|i| {
             let on_launch = shared.clone();
             i.listen(move || on_launch.summon())
         });
-        let app = App::new(shared, home, preferences, exit_on_hide);
+        let app = App::new(shared.clone(), home, preferences, exit_on_hide);
 
         let mut active = Box::new(ActiveWindow {
             hwnd,
@@ -1648,9 +1704,25 @@ pub mod win {
                     .as_millis()
                     .clamp(1, u32::MAX as u128) as u32
             });
-            // SAFETY: blocks in kernel until a message arrives or next_repaint is due.
-            unsafe {
-                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let handles: &[HANDLE] = control_handles.as_ref().map_or(&[], |c| c.raw.as_slice());
+            let ptr = if handles.is_empty() {
+                std::ptr::null()
+            } else {
+                handles.as_ptr()
+            };
+            // SAFETY: blocks in kernel until a control handle signals, a message arrives, or next_repaint is due.
+            let wait = unsafe {
+                MsgWaitForMultipleObjectsEx(handles.len() as u32, ptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            if !handles.is_empty() {
+                if wait == WAIT_OBJECT_0 {
+                    shared.summon();
+                    active.needs_paint = true;
+                } else if wait == WAIT_OBJECT_0 + 1 || wait == WAIT_OBJECT_0 + 2 {
+                    control_handles = None;
+                    shared.request_hide();
+                    active.needs_paint = true;
+                }
             }
         }
 
