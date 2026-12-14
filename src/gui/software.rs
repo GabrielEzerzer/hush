@@ -6,23 +6,103 @@ use std::collections::BTreeMap;
 use egui::epaint::{ClippedPrimitive, ImageData, Primitive, TextureId, Vertex, WHITE_UV};
 use egui::{Color32, Pos2, TexturesDelta};
 
+enum TexturePixels {
+    Alpha(Vec<u8>),
+    Rgba(Vec<Color32>),
+}
+
 struct Texture {
     width: usize,
     height: usize,
-    pixels: Vec<Color32>,
+    pixels: TexturePixels,
 }
 
 impl Texture {
-    fn sample_bilinear(&self, u: f32, v: f32) -> Color32 {
+    fn from_slice(width: usize, height: usize, pixels: &[Color32]) -> Self {
+        let alpha_only = pixels
+            .iter()
+            .all(|c| c.r() == c.a() && c.g() == c.a() && c.b() == c.a());
+        let data = if alpha_only {
+            TexturePixels::Alpha(pixels.iter().map(Color32::a).collect())
+        } else {
+            TexturePixels::Rgba(pixels.to_vec())
+        };
+        Self {
+            width,
+            height,
+            pixels: data,
+        }
+    }
+
+    fn patch(&mut self, px: usize, py: usize, iw: usize, ih: usize, src: &[Color32]) {
+        if let TexturePixels::Alpha(alpha) = &self.pixels
+            && !src.iter().all(|c| c.r() == c.a() && c.g() == c.a() && c.b() == c.a())
+        {
+            let upgraded = alpha
+                .iter()
+                .map(|&a| Color32::from_rgba_premultiplied(a, a, a, a))
+                .collect();
+            self.pixels = TexturePixels::Rgba(upgraded);
+        }
+        match &mut self.pixels {
+            TexturePixels::Alpha(dst) => {
+                for row in 0..ih {
+                    let dst_start = (py + row) * self.width + px;
+                    let src_start = row * iw;
+                    for col in 0..iw {
+                        dst[dst_start + col] = src[src_start + col].a();
+                    }
+                }
+            }
+            TexturePixels::Rgba(dst) => {
+                for row in 0..ih {
+                    let dst_start = (py + row) * self.width + px;
+                    let src_start = row * iw;
+                    dst[dst_start..dst_start + iw].copy_from_slice(&src[src_start..src_start + iw]);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample_alpha(&self, alpha: &[u8], u: f32, v: f32) -> u8 {
         let w = self.width as i32;
         let h = self.height as i32;
         if w == 0 || h == 0 {
-            return Color32::WHITE;
+            return 255;
         }
         let fx = (u * self.width as f32 - 0.5).clamp(0.0, (w - 1) as f32);
         let fy = (v * self.height as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-        let x0 = fx.floor() as i32;
-        let y0 = fy.floor() as i32;
+        let x0 = fx as i32;
+        let y0 = fy as i32;
+        let wx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+        let wy = ((fy - y0 as f32) * 256.0 + 0.5) as u32;
+        let row0 = y0 as usize * self.width;
+        if wx == 0 && wy == 0 {
+            return alpha[row0 + x0 as usize];
+        }
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let row1 = y1 as usize * self.width;
+        let ix = 256 - wx;
+        let iy = 256 - wy;
+        let a00 = u32::from(alpha[row0 + x0 as usize]);
+        let a10 = u32::from(alpha[row0 + x1 as usize]);
+        let a01 = u32::from(alpha[row1 + x0 as usize]);
+        let a11 = u32::from(alpha[row1 + x1 as usize]);
+        ((a00 * (ix * iy) + a10 * (wx * iy) + a01 * (ix * wy) + a11 * (wx * wy) + 32768) >> 16) as u8
+    }
+
+    fn sample_rgba(&self, pixels: &[Color32], u: f32, v: f32) -> [u8; 4] {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if w == 0 || h == 0 {
+            return [255, 255, 255, 255];
+        }
+        let fx = (u * self.width as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = (v * self.height as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = fx as i32;
+        let y0 = fy as i32;
         let x1 = (x0 + 1).min(w - 1);
         let y1 = (y0 + 1).min(h - 1);
         let wx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
@@ -32,10 +112,10 @@ impl Texture {
 
         let row0 = y0 as usize * self.width;
         let row1 = y1 as usize * self.width;
-        let c00 = self.pixels[row0 + x0 as usize].to_array();
-        let c10 = self.pixels[row0 + x1 as usize].to_array();
-        let c01 = self.pixels[row1 + x0 as usize].to_array();
-        let c11 = self.pixels[row1 + x1 as usize].to_array();
+        let c00 = pixels[row0 + x0 as usize].to_array();
+        let c10 = pixels[row0 + x1 as usize].to_array();
+        let c01 = pixels[row1 + x0 as usize].to_array();
+        let c11 = pixels[row1 + x1 as usize].to_array();
 
         let w00 = ix * iy;
         let w10 = wx * iy;
@@ -50,7 +130,7 @@ impl Texture {
                 + 32768)
                 >> 16) as u8
         };
-        Color32::from_rgba_premultiplied(blend(0), blend(1), blend(2), blend(3))
+        [blend(0), blend(1), blend(2), blend(3)]
     }
 }
 
@@ -69,22 +149,10 @@ impl Rasterizer {
                 && px + iw <= existing.width
                 && py + ih <= existing.height
             {
-                for row in 0..ih {
-                    let dst_start = (py + row) * existing.width + px;
-                    let src_start = row * iw;
-                    existing.pixels[dst_start..dst_start + iw]
-                        .copy_from_slice(&image.pixels[src_start..src_start + iw]);
-                }
+                existing.patch(px, py, iw, ih, &image.pixels);
                 continue;
             }
-            self.textures.insert(
-                *id,
-                Texture {
-                    width: iw,
-                    height: ih,
-                    pixels: image.pixels.clone(),
-                },
-            );
+            self.textures.insert(*id, Texture::from_slice(iw, ih, &image.pixels));
         }
         for id in &delta.free {
             self.textures.remove(id);
@@ -256,15 +324,10 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
         area = -area;
     }
 
-    let min_x = p0.x.min(p1.x).min(p2.x).floor() as i32;
-    let max_x = p0.x.max(p1.x).max(p2.x).ceil() as i32;
-    let min_y = p0.y.min(p1.y).min(p2.y).floor() as i32;
-    let max_y = p0.y.max(p1.y).max(p2.y).ceil() as i32;
-
-    let min_x = min_x.max(clip[0]);
-    let min_y = min_y.max(clip[1]);
-    let max_x = max_x.min(clip[2]);
-    let max_y = max_y.min(clip[3]);
+    let min_x = (p0.x.min(p1.x).min(p2.x).floor() as i32).max(clip[0]);
+    let min_y = (p0.y.min(p1.y).min(p2.y).floor() as i32).max(clip[1]);
+    let max_x = (p0.x.max(p1.x).max(p2.x).ceil() as i32).min(clip[2]);
+    let max_y = (p0.y.max(p1.y).max(p2.y).ceil() as i32).min(clip[3]);
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -342,7 +405,49 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
     let Some(tex) = tex else {
         return;
     };
+    let du_dx = (v0.uv.x - v2.uv.x) * dw0_dx + (v1.uv.x - v2.uv.x) * dw1_dx;
+    let dv_dx = (v0.uv.y - v2.uv.y) * dw0_dx + (v1.uv.y - v2.uv.y) * dw1_dx;
     let [fr, fg, fb_c, fa] = v0.color.to_array();
+
+    if flat_color && let TexturePixels::Alpha(alpha) = &tex.pixels {
+        let (r32, g32, b32, a32) = (u32::from(fr), u32::from(fg), u32::from(fb_c), u32::from(fa));
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            let mut xs = min_x;
+            let mut xe = max_x;
+            e0.clip_span(py, &mut xs, &mut xe);
+            e1.clip_span(py, &mut xs, &mut xe);
+            e2.clip_span(py, &mut xs, &mut xe);
+            if xs >= xe {
+                continue;
+            }
+            let w0 = e0.eval(xs, py) * inv_area;
+            let w1 = e1.eval(xs, py) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            let mut u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2;
+            let mut v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2;
+            let row = &mut fb[y as usize * width + xs as usize..y as usize * width + xe as usize];
+            for dst in row {
+                let ta = tex.sample_alpha(alpha, u, v);
+                if ta == 255 {
+                    *dst = blend_over(*dst, fr, fg, fb_c, fa);
+                } else if ta != 0 {
+                    let ta32 = u32::from(ta);
+                    *dst = blend_over(
+                        *dst,
+                        div255(r32 * ta32) as u8,
+                        div255(g32 * ta32) as u8,
+                        div255(b32 * ta32) as u8,
+                        div255(a32 * ta32) as u8,
+                    );
+                }
+                u += du_dx;
+                v += dv_dx;
+            }
+        }
+        return;
+    }
+
     let c0 = v0.color.to_array().map(f32::from);
     let c1 = v1.color.to_array().map(f32::from);
     let c2 = v2.color.to_array().map(f32::from);
@@ -359,16 +464,23 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
         }
         let mut w0 = e0.eval(xs, py) * inv_area;
         let mut w1 = e1.eval(xs, py) * inv_area;
+        let w2_start = 1.0 - w0 - w1;
+        let mut u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2_start;
+        let mut v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2_start;
         let row = &mut fb[y as usize * width + xs as usize..y as usize * width + xe as usize];
         for dst in row {
-            let w2 = 1.0 - w0 - w1;
-            let u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2;
-            let v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2;
-            let [tr, tg, tb, ta] = tex.sample_bilinear(u, v).to_array();
+            let [tr, tg, tb, ta] = match &tex.pixels {
+                TexturePixels::Alpha(alpha) => {
+                    let a = tex.sample_alpha(alpha, u, v);
+                    [a, a, a, a]
+                }
+                TexturePixels::Rgba(pixels) => tex.sample_rgba(pixels, u, v),
+            };
             if ta != 0 || tr != 0 || tg != 0 || tb != 0 {
                 let (vr, vg, vb, va) = if flat_color {
                     (fr, fg, fb_c, fa)
                 } else {
+                    let w2 = 1.0 - w0 - w1;
                     (
                         (c0[0] * w0 + c1[0] * w1 + c2[0] * w2 + 0.5).clamp(0.0, 255.0) as u8,
                         (c0[1] * w0 + c1[1] * w1 + c2[1] * w2 + 0.5).clamp(0.0, 255.0) as u8,
@@ -384,18 +496,22 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
             }
             w0 += dw0_dx;
             w1 += dw1_dx;
+            u += du_dx;
+            v += dv_dx;
         }
     }
 }
 
 #[cfg(windows)]
 pub mod win {
+    use std::hash::{Hash, Hasher};
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use egui::{ViewportCommand, ViewportId, ViewportInfo};
+    use egui::epaint::{ClippedPrimitive, Primitive};
+    use egui::{OutputCommand, ViewportCommand, ViewportId, ViewportInfo};
     use egui_winit::accesskit_winit;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
@@ -409,8 +525,9 @@ pub mod win {
     };
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition};
-    use winit::event::{StartCause, WindowEvent};
+    use winit::event::{ElementState, StartCause, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+    use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::platform::windows::WindowAttributesExtWindows;
     use winit::window::{Window, WindowId, WindowLevel};
 
@@ -421,7 +538,7 @@ pub mod win {
     use crate::{look, spawn_control_reader, window};
 
     enum UserEvent {
-        Repaint(Duration),
+        Repaint { delay: Duration, pass: u64 },
         AccessKit(accesskit_winit::Event),
     }
 
@@ -534,6 +651,43 @@ pub mod win {
         }
     }
 
+    fn primitives_hash(primitives: &[ClippedPrimitive], ppp: f32) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ppp.to_bits().hash(&mut hasher);
+        primitives.len().hash(&mut hasher);
+        for ClippedPrimitive { clip_rect, primitive } in primitives {
+            clip_rect.min.x.to_bits().hash(&mut hasher);
+            clip_rect.min.y.to_bits().hash(&mut hasher);
+            clip_rect.max.x.to_bits().hash(&mut hasher);
+            clip_rect.max.y.to_bits().hash(&mut hasher);
+            if let Primitive::Mesh(mesh) = primitive {
+                mesh.texture_id.hash(&mut hasher);
+                mesh.indices.hash(&mut hasher);
+                mesh.vertices.len().hash(&mut hasher);
+                for v in &mesh.vertices {
+                    v.pos.x.to_bits().hash(&mut hasher);
+                    v.pos.y.to_bits().hash(&mut hasher);
+                    v.uv.x.to_bits().hash(&mut hasher);
+                    v.uv.y.to_bits().hash(&mut hasher);
+                    v.color.hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    fn read_clipboard_text() -> Option<String> {
+        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        let normalized = text.replace("\r\n", "\n");
+        (!normalized.is_empty()).then_some(normalized)
+    }
+
+    fn write_clipboard_text(text: String) {
+        if let Ok(mut board) = arboard::Clipboard::new() {
+            let _ = board.set_text(text);
+        }
+    }
+
     struct Runner {
         home: Option<Result<PathBuf, String>>,
         preferences: Preferences,
@@ -554,27 +708,50 @@ pub mod win {
         app: App,
         rasterizer: Rasterizer,
         surface: Option<Surface>,
+        last_frame_hash: Option<u64>,
         next_repaint: Option<Instant>,
         revealed_once: bool,
         _lock: Option<std::fs::File>,
     }
 
     impl ActiveWindow {
+        fn schedule_repaint(&mut self, delay: Duration) {
+            if delay.is_zero() {
+                self.next_repaint = None;
+                self.window.request_redraw();
+            } else if delay < Duration::from_secs(3600) {
+                let when = Instant::now() + delay + Duration::from_millis(2);
+                self.next_repaint = Some(self.next_repaint.map_or(when, |old| old.min(when)));
+            }
+        }
+
         fn paint(&mut self, event_loop: &ActiveEventLoop) {
             self.next_repaint = None;
             egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
             let mut raw_input = self.egui_winit.take_egui_input(&self.window);
             raw_input.viewports = [(ViewportId::ROOT, self.viewport_info.clone())].into_iter().collect();
 
-            let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            let mut full_output = self.egui_ctx.run(raw_input, |ctx| {
                 self.app.update_ui(ctx);
             });
 
             self.viewport_info.events.clear();
+            for cmd in &full_output.platform_output.commands {
+                if let OutputCommand::CopyText(text) = cmd {
+                    write_clipboard_text(text.clone());
+                }
+            }
+            full_output
+                .platform_output
+                .commands
+                .retain(|c| !matches!(c, OutputCommand::CopyText(_)));
             self.egui_winit
                 .handle_platform_output(&self.window, full_output.platform_output);
 
-            self.rasterizer.apply_textures(&full_output.textures_delta);
+            let textures_changed = !full_output.textures_delta.is_empty();
+            if textures_changed {
+                self.rasterizer.apply_textures(&full_output.textures_delta);
+            }
             let size = self.window.inner_size();
             if size.width > 0 && size.height > 0 {
                 let needs_new = self
@@ -583,19 +760,24 @@ pub mod win {
                     .is_none_or(|s| s.width != size.width || s.height != size.height);
                 if needs_new {
                     self.surface = Surface::new(size.width, size.height);
+                    self.last_frame_hash = None;
                 }
                 if let Some(surface) = self.surface.as_mut() {
                     let primitives = self
                         .egui_ctx
                         .tessellate(full_output.shapes, full_output.pixels_per_point);
-                    self.rasterizer.paint(
-                        &primitives,
-                        full_output.pixels_per_point,
-                        size.width as usize,
-                        size.height as usize,
-                        surface.pixels_mut(),
-                    );
-                    surface.present(self.hwnd);
+                    let hash = primitives_hash(&primitives, full_output.pixels_per_point);
+                    if textures_changed || self.last_frame_hash != Some(hash) {
+                        self.rasterizer.paint(
+                            &primitives,
+                            full_output.pixels_per_point,
+                            size.width as usize,
+                            size.height as usize,
+                            surface.pixels_mut(),
+                        );
+                        surface.present(self.hwnd);
+                        self.last_frame_hash = Some(hash);
+                    }
                 }
             }
 
@@ -623,25 +805,17 @@ pub mod win {
                             self.egui_winit.egui_input_mut().events.push(egui::Event::Copy);
                         }
                         egui_winit::ActionRequested::Paste => {
-                            if let Some(contents) = self.egui_winit.clipboard_text() {
-                                let contents = contents.replace("\r\n", "\n");
-                                if !contents.is_empty() {
-                                    self.egui_winit
-                                        .egui_input_mut()
-                                        .events
-                                        .push(egui::Event::Paste(contents));
-                                }
+                            if let Some(contents) = read_clipboard_text() {
+                                self.egui_winit
+                                    .egui_input_mut()
+                                    .events
+                                    .push(egui::Event::Paste(contents));
                             }
                         }
                         egui_winit::ActionRequested::Screenshot(_) => {}
                     }
                 }
-                let delay = viewport_output.repaint_delay;
-                if delay.is_zero() {
-                    self.window.request_redraw();
-                } else if delay < Duration::from_secs(3600) {
-                    self.next_repaint = Some(Instant::now() + delay);
-                }
+                self.schedule_repaint(viewport_output.repaint_delay);
             }
 
             if !self.revealed_once {
@@ -706,7 +880,10 @@ pub mod win {
             look::install_style(&egui_ctx);
             let repaint_proxy = self.proxy.clone();
             egui_ctx.set_request_repaint_callback(move |info| {
-                let _ = repaint_proxy.send_event(UserEvent::Repaint(info.delay));
+                let _ = repaint_proxy.send_event(UserEvent::Repaint {
+                    delay: info.delay,
+                    pass: info.current_cumulative_pass_nr,
+                });
             });
 
             let mut egui_winit = egui_winit::State::new(
@@ -715,7 +892,7 @@ pub mod win {
                 event_loop,
                 Some(window.scale_factor() as f32),
                 window.theme(),
-                Some(2048),
+                Some(1024),
             );
             egui_winit.init_accesskit(event_loop, &window, self.proxy.clone());
 
@@ -739,6 +916,7 @@ pub mod win {
                 app,
                 rasterizer: Rasterizer::default(),
                 surface: None,
+                last_frame_hash: None,
                 next_repaint: None,
                 revealed_once: self.hidden,
                 _lock: lock,
@@ -750,9 +928,8 @@ pub mod win {
         fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
             if let StartCause::ResumeTimeReached { .. } = cause
                 && let Some(state) = self.state.as_mut()
-                && state.next_repaint.is_some_and(|t| Instant::now() >= t)
+                && state.next_repaint.take().is_some()
             {
-                state.next_repaint = None;
                 state.window.request_redraw();
             }
         }
@@ -762,13 +939,10 @@ pub mod win {
                 return;
             };
             match event {
-                UserEvent::Repaint(delay) => {
-                    if delay.is_zero() {
-                        state.next_repaint = None;
-                        state.window.request_redraw();
-                    } else if delay < Duration::from_secs(3600) {
-                        let when = Instant::now() + delay;
-                        state.next_repaint = Some(state.next_repaint.map_or(when, |old| old.min(when)));
+                UserEvent::Repaint { delay, pass } => {
+                    let current = state.egui_ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+                    if current == pass || current == pass + 1 {
+                        state.schedule_repaint(delay);
                     }
                 }
                 UserEvent::AccessKit(ak) => match &ak.window_event {
@@ -794,6 +968,22 @@ pub mod win {
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::RedrawRequested => state.paint(event_loop),
+                WindowEvent::KeyboardInput {
+                    event: ref key_event, ..
+                } if key_event.state == ElementState::Pressed
+                    && matches!(key_event.physical_key, PhysicalKey::Code(KeyCode::KeyV))
+                    && state.egui_winit.egui_input().modifiers.ctrl
+                    && !state.egui_winit.egui_input().modifiers.alt =>
+                {
+                    if let Some(contents) = read_clipboard_text() {
+                        state
+                            .egui_winit
+                            .egui_input_mut()
+                            .events
+                            .push(egui::Event::Paste(contents));
+                        state.window.request_redraw();
+                    }
+                }
                 other => {
                     let response = state.egui_winit.on_window_event(&state.window, &other);
                     if response.repaint {

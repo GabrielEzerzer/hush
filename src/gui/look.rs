@@ -82,17 +82,21 @@ pub fn install_fonts(ctx: &Context) {
         ("bold-mono", "consolab.ttf", FontFamily::Name("key".into())),
         ("mono", "consola.ttf", FontFamily::Monospace),
     ] {
-        let Some(bytes) = system_font(file) else {
+        let Some(data) = system_font(file) else {
             continue;
         };
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(name.into(), data);
         match family {
             FontFamily::Name(_) if name == "bold-mono" => bold_mono.insert(0, name.into()),
             FontFamily::Name(_) => semibold.insert(0, name.into()),
             family => fonts.families.entry(family).or_default().insert(0, name.into()),
         }
+    }
+    if semibold.is_empty() && fonts.font_data.contains_key("ui") {
+        semibold.push("ui".into());
+    }
+    if bold_mono.is_empty() && fonts.font_data.contains_key("mono") {
+        bold_mono.push("mono".into());
     }
     fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
     fonts.families.insert(FontFamily::Name("key".into()), bold_mono);
@@ -132,9 +136,64 @@ pub fn key(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("key".into()))
 }
 
-fn system_font(file: &str) -> Option<Vec<u8>> {
+#[cfg(windows)]
+fn system_font(file: &str) -> Option<Arc<FontData>> {
+    use std::collections::BTreeMap;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<Arc<FontData>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(cached) = guard.get(file) {
+        return cached.clone();
+    }
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()
+    let path = std::path::Path::new(&windows).join("Fonts").join(file);
+    let mapped = (|| {
+        let handle = std::fs::File::open(&path).ok()?;
+        let len = usize::try_from(handle.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: handle is an open read-only file handle and len is its non-zero length.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                handle.as_raw_handle() as HANDLE,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return None;
+        }
+        // SAFETY: mapping is a valid read-only section covering len bytes; view stays mapped for process lifetime.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        // SAFETY: closing the section handle leaves the mapped view valid until process exit.
+        unsafe {
+            CloseHandle(mapping);
+        }
+        if view.Value.is_null() {
+            return None;
+        }
+        // SAFETY: view.Value points to len immutable bytes mapped for the lifetime of the process.
+        let bytes = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), len) };
+        Some(Arc::new(FontData::from_static(bytes)))
+    })();
+    guard.insert(file.to_owned(), mapped.clone());
+    mapped
+}
+
+#[cfg(not(windows))]
+fn system_font(file: &str) -> Option<Arc<FontData>> {
+    let windows = std::env::var_os("WINDIR")?;
+    let bytes = std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()?;
+    Some(Arc::new(FontData::from_owned(bytes)))
 }
 
 pub fn ui(size: f32) -> FontId {
