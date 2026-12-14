@@ -149,7 +149,7 @@ struct ProjectView {
     names: Vec<String>,
     revealed: BTreeMap<String, Zeroizing<String>>,
     highlight: Option<String>,
-    scroll_to_highlight: bool,
+    opening: bool,
     copied: BTreeMap<String, Instant>,
 }
 
@@ -157,6 +157,7 @@ impl ProjectView {
     fn switch_env(&mut self, env: String, names: Vec<String>) {
         self.names = names;
         self.env = env;
+        self.opening = true;
         self.revealed.clear();
         self.copied.clear();
         self.highlight = None;
@@ -332,7 +333,7 @@ impl App {
                             env,
                             names,
                             revealed: BTreeMap::new(),
-                            scroll_to_highlight: highlight.is_some(),
+                            opening: true,
                             highlight,
                             copied: BTreeMap::new(),
                         });
@@ -789,7 +790,13 @@ fn header(ui: &mut Ui, text: &str, mark: Option<Mark>, actions: &mut Vec<Action>
     }
 }
 
-fn segments(ui: &mut Ui, id: &str, choices: &[impl AsRef<str>], current: &str) -> Option<usize> {
+fn segments(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    choices: &[impl AsRef<str>],
+    current: &str,
+    opening: bool,
+) -> Option<usize> {
     let c = palette(ui);
     let s = scale(ui);
     let (rect, _) = full_width(ui, s(49.0, 54.0), Sense::hover());
@@ -801,13 +808,13 @@ fn segments(ui: &mut Ui, id: &str, choices: &[impl AsRef<str>], current: &str) -
     let mut strip = ui.new_child(UiBuilder::new().max_rect(inner));
     strip.set_clip_rect(inner);
     let salt = (id, current, choices.len());
-    let mut scroll = ScrollArea::horizontal().id_salt(salt).auto_shrink(false);
-    if egui::scroll_area::State::load(ui.ctx(), strip.make_persistent_id(Id::new(salt))).is_none()
-        && let Some(index) = choices.iter().position(|choice| choice.as_ref() == current)
-    {
+    if opening && let Some(index) = choices.iter().position(|choice| choice.as_ref() == current) {
         let right = (width + 3.0) * (index + 1) as f32 - 3.0;
-        scroll = scroll.horizontal_scroll_offset((right - inner.width()).max(0.0));
+        let mut state = egui::scroll_area::State::default();
+        state.offset.x = (right - inner.width()).max(0.0);
+        state.store(ui.ctx(), strip.make_persistent_id(Id::new(&salt)));
     }
+    let scroll = ScrollArea::horizontal().id_salt(salt).auto_shrink(false);
     scroll.show(&mut strip, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -862,12 +869,12 @@ fn display_view(ui: &mut Ui, preferences: &mut Preferences, actions: &mut Vec<Ac
     heading(ui, "Window size", true);
     let sizes = ["Desktop", "Compact"];
     let compact = preferences.size(ui.input(|i| i.viewport().monitor_size)).x == 400.0;
-    if let Some(index) = segments(ui, "sizes", &sizes, sizes[usize::from(compact)]) {
+    if let Some(index) = segments(ui, "sizes", &sizes, sizes[usize::from(compact)], false) {
         preferences.compact = Some(index == 1);
     }
     heading(ui, "Theme", true);
     let themes = ["Dark", "Light"];
-    if let Some(index) = segments(ui, "themes", &themes, themes[usize::from(preferences.light)]) {
+    if let Some(index) = segments(ui, "themes", &themes, themes[usize::from(preferences.light)], false) {
         preferences.light = index == 1;
     }
 }
@@ -1300,7 +1307,8 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
     let s = scale(ui);
     header(ui, &view.project, Some(view.mark), actions);
     ui.add_space(s(16.0, 20.0));
-    if let Some(i) = segments(ui, "environments", &view.envs, &view.env)
+    let opening = std::mem::take(&mut view.opening);
+    if let Some(i) = segments(ui, ("environments", &view.project), &view.envs, &view.env, opening)
         && view.envs[i] != view.env
     {
         actions.push(Action::Env(view.envs[i].clone()));
@@ -1326,11 +1334,14 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 let mut job = LayoutJob::simple(name.clone(), look::key(s(16.0, 18.0)), c.ink, text_width);
                 job.wrap.break_anywhere = true;
                 let key = ui.painter().layout_job(job);
-                let height = key.size().y + if revealed.is_some() { 25.0 } else { 0.0 };
+                let value = revealed.map(|value| {
+                    ui.painter()
+                        .layout(value.to_string(), look::mono(14.0), c.dim, text_width)
+                });
+                let height = key.size().y + value.as_ref().map_or(0.0, |v| v.size().y + 6.0);
                 let (row, _) = full_width(ui, s(73.0, 86.0).max(height + 18.0), Sense::hover());
-                if selected && view.scroll_to_highlight {
+                if selected && opening {
                     ui.scroll_to_rect(row, Some(Align::Center));
-                    view.scroll_to_highlight = false;
                 }
                 if selected {
                     row_fill(ui, row, true, 0.0);
@@ -1343,14 +1354,8 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 let pos = pos2(row.left() + padding, row.center().y - height / 2.0);
                 let clip = ui.painter_at(Rect::from_min_size(pos, vec2(text_width, height)));
                 clip.galley(pos, key, c.ink);
-                if let Some(value) = revealed {
-                    clip.text(
-                        pos2(pos.x, pos.y + height - 12.5),
-                        Align2::LEFT_CENTER,
-                        value.as_str(),
-                        look::mono(14.0),
-                        c.dim,
-                    );
+                if let Some(value) = value {
+                    clip.galley(pos2(pos.x, pos.y + height - value.size().y), value, c.dim);
                 }
                 if eye(ui, show, name, revealed.is_some()) {
                     actions.push(Action::Reveal(name.clone()));
@@ -1665,7 +1670,7 @@ mod tests {
             names: vec!["TOKEN".to_owned()],
             revealed: BTreeMap::from([("TOKEN".to_owned(), Zeroizing::new("Xk3v9QpL2mRt7wZa".to_owned()))]),
             highlight: None,
-            scroll_to_highlight: false,
+            opening: true,
             copied: BTreeMap::new(),
         }
     }
@@ -1792,7 +1797,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut choices = (0..10).map(|i| format!("test-{i}")).collect::<Vec<_>>();
                 choices.push("staging".into());
-                segments(ui, "environments", &choices, "staging");
+                segments(ui, "environments", &choices, "staging", true);
                 project_row(
                     ui,
                     Mark::for_name("alpha"),
@@ -1820,6 +1825,77 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(visible.contains(&"staging"));
         assert!(visible.contains(&" · staging"));
+    }
+
+    fn project_frame(ctx: &egui::Context, view: &mut ProjectView, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 460.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| project_view(ui, view, &mut Vec::new()));
+        })
+    }
+
+    #[test]
+    fn revealed_lines_fit_below_the_name() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
+        let value = "first\nsecond\nthird\nfourth";
+        view.revealed.insert("TOKEN".into(), Zeroizing::new(value.into()));
+        let frame = project_frame(&ctx, &mut view, vec![]);
+        let bounds = |name| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => Some((t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (text, clip) = bounds(value);
+        assert!(text.top() > bounds("TOKEN").0.bottom());
+        assert!(clip.contains_rect(text));
+    }
+
+    #[test]
+    fn opening_a_project_keeps_the_active_environment_visible_after_scrolling() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let project = |name: &str| {
+            let mut view = demo_view();
+            view.project = name.into();
+            view.envs.extend((0..6).map(|i| format!("test-{i}")));
+            view
+        };
+        let visible = |view: &mut ProjectView| {
+            project_frame(&ctx, view, vec![]).shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == "dev" && s.clip_rect.contains_rect(t.visual_bounding_rect()))
+            })
+        };
+        let mut first = project("alpha");
+        assert!(visible(&mut first));
+        project_frame(
+            &ctx,
+            &mut first,
+            vec![
+                Event::PointerMoved(pos2(150.0, 98.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-400.0, 0.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..15 {
+            project_frame(&ctx, &mut first, vec![]);
+        }
+        assert!(!visible(&mut first));
+        assert!(visible(&mut project("beta")));
+        assert!(visible(&mut project("alpha")));
     }
 
     fn galleys_left_after(blank_passes: u8) -> usize {
