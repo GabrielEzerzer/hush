@@ -118,7 +118,13 @@ cargo install --path . --features gui    # installs hush and hush-gui
 
 It keeps running in the background. Ctrl+Alt+H shows or hides it from anywhere, and Esc or clicking elsewhere hides it. Starting `hush-gui` again shows the running window instead of opening a second one; `hush-gui --hidden` starts it without showing it.
 
-Typing searches project and secret names: Tab accepts the grey completion, Enter opens the top result, and Up and Down move the selection. Before you type, projects are grouped by when one of their secrets was last used. In a project, the eye shows a value and the copy button runs `hush copy`, so the clipboard is cleared after 30 s in the same way. The + button adds a secret to a project's `dev` environment, creating the project if it does not exist; the dice fills in a random 16-character value made of letters, digits and symbols that are safe in shells and `.env` files.
+The three most recently used projects appear as tiles. Other projects appear below them. Type to search project and secret names. Tab accepts the grey completion, Up and Down move the selection, and Enter opens it. A matching secret shows its project and the environment that will open. When a key exists in several environments, the window prefers `dev`.
+
+In a project, choose an environment above the list of names. The eye shows or hides a value. The copy button runs `hush copy` and briefly shows a check mark on success. The same 30-second clipboard clearing applies.
+
+Choose **+** to add a secret. Search for a project or type a new name, then select it with the arrow keys and Enter or click the row. The dice generates a random 16-character value using letters, digits and symbols safe in shells and `.env` files. The large **+** saves to `dev` and creates the project if needed.
+
+Open **…** in the search bar to choose Desktop (480 × 540) or Compact (400 × 460) and a dark or light theme. Smaller screens start in Compact. The window remembers these display choices on this machine in `hush-gui/display.json` in the local settings folder, separate from the vault.
 
 Each time the window hides, it drops the vault key and every value it decrypted, and reads the vault again when it is shown. It is meant for a person at the screen: it shows `prod` environments without `--allow-prod`, and the `CLAUDECODE` refusals don't apply to it.
 

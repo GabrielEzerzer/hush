@@ -9,27 +9,27 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use eframe::egui::layers::ShapeIdx;
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Event, FocusDirection, Id, Key, Layout, Margin, Modifiers, Rect,
-    Response, RichText, ScrollArea, Sense, Shape, TextEdit, TextFormat, Ui, UiBuilder, ViewportCommand, WidgetInfo,
-    WidgetType, pos2, vec2,
+    self, Align, Align2, Color32, Event, FocusDirection, Id, Key, Layout, Margin, Modifiers, Rect, Response, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextFormat, Ui, UiBuilder, Vec2, ViewportCommand,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
+use hushvault::monogram::{self, Mark};
 use hushvault::names::{check_case_clash, check_path_name, check_secret_name, check_secret_value, is_prod};
 use hushvault::search::{self, Hit};
 use hushvault::vault::{self, Usage, Vault};
 use hushvault::{clip, crypto, generate, groups};
 use zeroize::Zeroizing;
 
-use crate::look::{self, Edge, Icon};
+use crate::look::{self, Icon, palette, scale};
+use crate::preferences::Preferences;
 use crate::window::Window;
 
 const TICK: Duration = Duration::from_millis(1500);
 const NOTICE: Duration = Duration::from_secs(4);
 const BLANK_PASSES: u8 = 2;
-const MASK: &str = "••••••••••••";
 const SEARCH: &str = "search";
 const ADD_PROJECT: &str = "add-project";
 const ADD_NAME: &str = "add-name";
@@ -79,6 +79,7 @@ struct Open {
     secrets: Vec<(String, String)>,
     secret_env: BTreeMap<(String, String), String>,
     usage: Usage,
+    marks: BTreeMap<String, Mark>,
 }
 
 impl Open {
@@ -110,21 +111,13 @@ impl Open {
         Ok(Open {
             vault,
             home: home.to_path_buf(),
+            marks: monogram::assign(&projects),
             projects,
             envs,
             secrets: secret_env.keys().cloned().collect(),
             secret_env,
             usage,
         })
-    }
-
-    fn default_env(&self, project: &str) -> String {
-        let envs = self.envs.get(project).map(Vec::as_slice).unwrap_or_default();
-        if envs.iter().any(|e| e == "dev") || envs.is_empty() {
-            "dev".to_owned()
-        } else {
-            envs[0].clone()
-        }
     }
 
     fn names(&self, project: &str, env: &str) -> Result<Vec<String>> {
@@ -149,13 +142,14 @@ impl Open {
 }
 
 struct ProjectView {
+    mark: Mark,
     project: String,
     envs: Vec<String>,
     env: String,
     names: Vec<String>,
     revealed: BTreeMap<String, Zeroizing<String>>,
     highlight: Option<String>,
-    scroll_to_highlight: bool,
+    opening: bool,
     copied: BTreeMap<String, Instant>,
 }
 
@@ -163,6 +157,7 @@ impl ProjectView {
     fn switch_env(&mut self, env: String, names: Vec<String>) {
         self.names = names;
         self.env = env;
+        self.opening = true;
         self.revealed.clear();
         self.copied.clear();
         self.highlight = None;
@@ -197,6 +192,7 @@ struct AddView {
     value: Zeroizing<String>,
     reveal: bool,
     picking: bool,
+    selected: usize,
     error: Option<(Field, String, Instant)>,
     focus: Option<Field>,
 }
@@ -209,6 +205,7 @@ impl AddView {
             value: Zeroizing::new(String::with_capacity(1024)),
             reveal: false,
             picking: false,
+            selected: 0,
             error: None,
             focus: Some(Field::Project),
         }
@@ -216,12 +213,14 @@ impl AddView {
 }
 
 enum View {
+    Display,
     Home,
     Project(ProjectView),
     Add(AddView),
 }
 
 enum Action {
+    Display,
     OpenProject {
         project: String,
         env: Option<String>,
@@ -239,6 +238,7 @@ enum Action {
 type Copied = (String, String, String, Result<(), String>);
 
 pub struct App {
+    preferences: Preferences,
     shared: Arc<Shared>,
     home: Result<PathBuf, String>,
     open: Option<Open>,
@@ -256,8 +256,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(shared: Arc<Shared>, home: Result<PathBuf, String>) -> App {
+    pub fn new(shared: Arc<Shared>, home: Result<PathBuf, String>, preferences: Preferences) -> App {
         App {
+            preferences,
             shared,
             home,
             open: None,
@@ -305,16 +306,15 @@ impl App {
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
-        let Some(open) = self.open.as_mut() else {
-            return;
-        };
         match action {
+            Action::Display => self.view = View::Display,
             Action::OpenProject {
                 project,
                 env,
                 highlight,
             } => {
-                let env = env.unwrap_or_else(|| open.default_env(&project));
+                let Some(open) = &self.open else { return };
+                let env = env.unwrap_or_else(|| default_env(&open.envs, &project).to_owned());
                 match open.names(&project, &env) {
                     Ok(names) => {
                         let mut envs = open.envs.get(&project).cloned().unwrap_or_default();
@@ -323,12 +323,17 @@ impl App {
                             envs.sort();
                         }
                         self.view = View::Project(ProjectView {
+                            mark: open
+                                .marks
+                                .get(&project)
+                                .copied()
+                                .unwrap_or_else(|| Mark::for_name(&project)),
                             project,
                             envs,
                             env,
                             names,
                             revealed: BTreeMap::new(),
-                            scroll_to_highlight: highlight.is_some(),
+                            opening: true,
                             highlight,
                             copied: BTreeMap::new(),
                         });
@@ -336,7 +341,11 @@ impl App {
                     Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
                 }
             }
-            Action::OpenAdd => self.view = View::Add(AddView::new()),
+            Action::OpenAdd => {
+                if self.open.is_some() {
+                    self.view = View::Add(AddView::new());
+                }
+            }
             Action::Home => {
                 self.notice = None;
                 self.view = View::Home;
@@ -344,6 +353,7 @@ impl App {
                 ctx.data_mut(|d| d.remove::<TextEditState>(Id::new(ADD_VALUE)));
             }
             Action::Env(env) => {
+                let Some(open) = self.open.as_mut() else { return };
                 if let View::Project(view) = &mut self.view {
                     match open.names(&view.project, &env) {
                         Ok(names) => {
@@ -355,6 +365,7 @@ impl App {
                 }
             }
             Action::Reveal(name) => {
+                let Some(open) = self.open.as_mut() else { return };
                 if let View::Project(view) = &mut self.view
                     && view.revealed.remove(&name).is_none()
                 {
@@ -367,6 +378,7 @@ impl App {
                 }
             }
             Action::Copy(name) => {
+                let Some(open) = self.open.as_mut() else { return };
                 if let View::Project(view) = &self.view {
                     copy_in_background(
                         ctx,
@@ -388,6 +400,7 @@ impl App {
                 }
             }
             Action::Save => {
+                let Some(open) = self.open.as_mut() else { return };
                 if let View::Add(add) = &mut self.view {
                     match save(open, add) {
                         Ok((project, name)) => {
@@ -488,22 +501,19 @@ fn move_cursor_to_end(ctx: &egui::Context, id: &str, chars: usize) {
     state.store(ctx, id);
 }
 
-fn now_and_offset() -> (i64, i64) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let offset = chrono::Local::now().offset().local_minus_utc();
-    (now, i64::from(offset))
-}
-
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !std::mem::replace(&mut self.painted, true) && !self.shared.showing.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if !std::mem::replace(&mut self.painted, true) {
+            if self.preferences.size(ctx.input(|i| i.viewport().monitor_size)) != self.preferences.size(None) {
+                self.preferences.resize(ctx);
+            }
+            if !self.shared.showing.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
         }
         if self.shared.hide.swap(false, Ordering::SeqCst) {
             self.hide(ctx);
@@ -521,7 +531,10 @@ impl eframe::App for App {
             if result.is_ok()
                 && let Some(open) = self.open.as_mut()
             {
-                let now = u64::try_from(now_and_offset().0).unwrap_or(0);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
                 open.usage.insert(vault::usage_key(&project, &env, &name), now);
             }
             if let View::Project(view) = &mut self.view
@@ -563,11 +576,32 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let full = ui.max_rect();
-            ui.painter().rect_filled(full, 14.0, look::BG);
-            let inner = full.shrink(14.0);
+            let s = scale(ui);
+            ui.painter().rect(
+                full,
+                s(26.0, 30.0),
+                palette(ui).bg,
+                Stroke::new(1.0_f32, Color32::from_gray(128).gamma_multiply(0.25)),
+                StrokeKind::Inside,
+            );
+            let inner = full.shrink(s(18.0, 22.0));
             ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                ui.set_clip_rect(inner);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
                 match &mut self.view {
+                    View::Display => {
+                        let old = self.preferences;
+                        display_view(ui, &mut self.preferences, &mut actions);
+                        if old != self.preferences {
+                            ctx.set_theme(self.preferences.theme());
+                            if old.compact != self.preferences.compact {
+                                self.preferences.resize(ctx);
+                            }
+                            if self.preferences.save().is_err() {
+                                self.notice = Some(("Could not save display settings".into(), Instant::now()));
+                            }
+                        }
+                    }
                     View::Home => home_view(
                         ui,
                         self.open.as_ref(),
@@ -578,7 +612,11 @@ impl eframe::App for App {
                         &mut actions,
                     ),
                     View::Project(view) => project_view(ui, view, &mut actions),
-                    View::Add(add) => add_view(ui, self.open.as_ref(), add, &mut actions),
+                    View::Add(add) => {
+                        if let Some(open) = &self.open {
+                            add_view(ui, &open.projects, &open.marks, add, &mut actions);
+                        }
+                    }
                 }
                 if let Some((message, at)) = &self.notice
                     && at.elapsed() < NOTICE
@@ -595,13 +633,16 @@ impl eframe::App for App {
 }
 
 fn notice(ui: &Ui, area: Rect, message: &str) {
-    let galley = ui
-        .painter()
-        .layout(message.to_owned(), look::ui(12.0), look::ERROR, area.width() - 16.0);
+    let galley = ui.painter().layout(
+        message.to_owned(),
+        look::ui(12.0),
+        palette(ui).rose,
+        area.width() - 16.0,
+    );
     let pos = pos2(area.center().x - galley.size().x / 2.0, area.bottom() - galley.size().y);
     let back = Rect::from_min_size(pos, galley.size()).expand(6.0);
-    ui.painter().rect_filled(back, 8.0, look::CARD);
-    ui.painter().galley(pos, galley, look::ERROR);
+    ui.painter().rect_filled(back, 8.0, palette(ui).plate);
+    ui.painter().galley(pos, galley, palette(ui).rose);
 }
 
 fn hover(ui: &Ui, response: &Response) -> f32 {
@@ -618,61 +659,224 @@ fn hover(ui: &Ui, response: &Response) -> f32 {
     }
 }
 
-fn icon_fill(ui: &Ui, rect: Rect, response: &Response, radius: f32, rest: Color32, lit: Color32, on: bool) {
-    let fill = if on {
-        lit
-    } else {
-        rest.lerp_to_gamma(lit, hover(ui, response))
-    };
-    if fill.a() > 0 {
-        ui.painter().rect_filled(rect, radius, fill);
-    }
+fn full_width(ui: &mut Ui, height: f32, sense: Sense) -> (Rect, Response) {
+    ui.allocate_exact_size(vec2(ui.available_width(), height), sense)
 }
 
-fn primary(ui: &Ui, rect: Rect, response: &Response, icon: Icon) {
-    let fill = if response.is_pointer_button_down_on() {
-        look::PRIMARY_PRESSED
-    } else {
-        look::PRIMARY.lerp_to_gamma(look::PRIMARY_HOVER, hover(ui, response))
-    };
-    look::surface(ui.painter(), rect, fill, Edge::None);
-    look::icon(ui.painter(), icon, rect.center(), 20.0, look::ON_PRIMARY);
-}
-
-fn back_button(ui: &mut Ui) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
-    icon_fill(ui, rect, &response, look::RADIUS, look::CARD, look::CARD2, false);
-    look::icon(ui.painter(), Icon::Back, rect.center(), 20.0, look::TEXT);
-    named(response, "Back").on_hover_text("Back").clicked()
-}
-
-fn project_card(ui: &mut Ui, project: &str, secret: Option<&str>, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::click());
-    let painter = ui.painter();
-    if selected {
-        look::surface(painter, rect, look::CARD2, Edge::Selected);
-    } else {
-        let fill = look::CARD.lerp_to_gamma(look::CARD2, hover(ui, &response));
-        look::surface(painter, rect, fill, Edge::Hairline);
-    }
-    let mono = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 12.0), vec2(36.0, 36.0));
-    look::monogram(painter, mono, project);
-    let x = mono.right() + 12.0;
-    let name = secret.unwrap_or(project);
-    let galley = painter.layout_no_wrap(name.to_owned(), look::ui(15.0), look::TEXT);
-    let width = galley.size().x;
-    let top = rect.center().y - galley.size().y / 2.0;
-    painter.galley(pos2(x, top), galley.clone(), look::TEXT);
-    if secret.is_some() {
-        let dim = painter.layout_no_wrap(project.to_owned(), look::ui(12.0), look::DIM);
-        let ascent = |g: &egui::Galley| g.rows[0].row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y);
-        let dim_top = top + ascent(&galley) - ascent(&dim);
-        painter.galley(pos2(x + width + 8.0, dim_top), dim, look::DIM);
-    }
-    named(
-        response,
-        &secret.map_or_else(|| project.to_owned(), |s| format!("{s} in {project}")),
+fn right_square(rect: Rect, size: f32, margin: f32) -> Rect {
+    Rect::from_center_size(
+        pos2(rect.right() - margin - size / 2.0, rect.center().y),
+        Vec2::splat(size),
     )
+}
+
+fn focus_ring(ui: &Ui, response: &Response, radius: f32) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            radius,
+            Stroke::new(2.0_f32, palette(ui).blue),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+enum Button {
+    Quiet,
+    Raised,
+    Primary,
+    Accent,
+    Done,
+}
+
+fn icon_button(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str, kind: Button) -> Response {
+    let c = palette(ui);
+    let response = ui.interact(rect, id, Sense::click());
+    let t = hover(ui, &response);
+    let (bg, fg) = match kind {
+        Button::Quiet => (
+            Color32::TRANSPARENT.lerp_to_gamma(c.sub, t),
+            c.dim.lerp_to_gamma(c.ink, t),
+        ),
+        Button::Raised => (c.sub.lerp_to_gamma(c.blue, t), c.ink.lerp_to_gamma(c.on, t)),
+        Button::Primary => (c.ink.lerp_to_gamma(c.dim, t * 0.3), c.bg),
+        Button::Accent => (c.blue.lerp_to_gamma(c.ink, t * 0.15), c.on),
+        Button::Done => (c.mint, c.on),
+    };
+    let primary = matches!(kind, Button::Primary);
+    let radius = if primary { 17.0 } else { 14.0 };
+    let size = if primary {
+        30.0
+    } else if matches!(icon, Icon::Dice) {
+        28.0
+    } else {
+        scale(ui)(23.0, 25.0)
+    };
+    let face = if response.is_pointer_button_down_on() {
+        rect.shrink(1.5)
+    } else {
+        rect
+    };
+    ui.painter().rect_filled(face, radius, bg);
+    look::icon(ui.painter(), icon, face.center(), size, fg);
+    focus_ring(ui, &response, radius);
+    named(response, label)
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn eye(ui: &Ui, rect: Rect, name: &str, on: bool) -> bool {
+    let (icon, kind, verb) = if on {
+        (Icon::Hide, Button::Raised, "Hide")
+    } else {
+        (Icon::Eye, Button::Quiet, "Show")
+    };
+    icon_button(ui, rect, Id::new(("eye", name)), icon, &format!("{verb} {name}"), kind).clicked()
+}
+
+fn label(ui: &Ui, rect: Rect, text: &str, font: egui::FontId, color: Color32, centered: bool) -> bool {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        TextFormat {
+            extra_letter_spacing: -font.size * if font.size >= 28.0 { 0.045 } else { 0.02 },
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let truncated = galley.elided;
+    let x = if centered {
+        rect.center().x - galley.size().x * 0.5
+    } else {
+        rect.left()
+    };
+    ui.painter_at(rect)
+        .galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, color);
+    truncated
+}
+
+fn heading(ui: &mut Ui, text: &str, form: bool) {
+    let s = scale(ui);
+    ui.add_space(if form { s(17.0, 22.0) } else { s(21.0, 24.0) });
+    let (rect, _) = full_width(ui, s(18.0, 19.0), Sense::hover());
+    ui.painter().text(
+        look::at(rect, if form { 0.0 } else { 3.0 }),
+        Align2::LEFT_CENTER,
+        text,
+        look::semibold(s(15.0, 16.0)),
+        palette(ui).dim,
+    );
+    ui.add_space(if form { 8.0 } else { s(10.0, 12.0) });
+}
+
+fn header(ui: &mut Ui, text: &str, mark: Option<Mark>, actions: &mut Vec<Action>) {
+    let s = scale(ui);
+    let side = s(48.0, 54.0);
+    let (rect, _) = full_width(ui, side, Sense::hover());
+    let back = Rect::from_min_size(rect.min, Vec2::splat(side));
+    if icon_button(ui, back, Id::new("back"), Icon::Back, "Back", Button::Raised).clicked() {
+        actions.push(Action::Home);
+    }
+    let mut title = rect;
+    title.set_left(back.right() + 12.0);
+    if let Some(mark) = mark {
+        look::mark(ui, look::at(title, 15.5), 31.0, mark, palette(ui).bg);
+        title.set_left(title.left() + 43.0);
+    }
+    if label(ui, title, text, look::semibold(s(28.0, 32.0)), palette(ui).ink, false) {
+        ui.interact(title, Id::new("title"), Sense::hover()).on_hover_text(text);
+    }
+}
+
+fn segments(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    choices: &[impl AsRef<str>],
+    current: &str,
+    opening: bool,
+) -> Option<usize> {
+    let c = palette(ui);
+    let s = scale(ui);
+    let (rect, _) = full_width(ui, s(49.0, 54.0), Sense::hover());
+    ui.painter().rect_filled(rect, 16.0, c.plate);
+    let mut selected = None;
+    let inner = rect.shrink(4.0);
+    let width = ((inner.width() + 3.0) / choices.len() as f32 - 3.0).max(86.0);
+    let font = look::semibold(s(17.0, 18.0));
+    let mut strip = ui.new_child(UiBuilder::new().max_rect(inner));
+    strip.set_clip_rect(inner);
+    let salt = (id, current, choices.len());
+    if opening && let Some(index) = choices.iter().position(|choice| choice.as_ref() == current) {
+        let right = (width + 3.0) * (index + 1) as f32 - 3.0;
+        let mut state = egui::scroll_area::State::default();
+        state.offset.x = (right - inner.width()).max(0.0);
+        state.store(ui.ctx(), strip.make_persistent_id(Id::new(&salt)));
+    }
+    let scroll = ScrollArea::horizontal().id_salt(salt).auto_shrink(false);
+    scroll.show(&mut strip, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (i, choice) in choices.iter().enumerate() {
+                let text = choice.as_ref();
+                let active = text == current;
+                let (button, response) = ui.allocate_exact_size(vec2(width, inner.height()), Sense::click());
+                let bg = if active {
+                    c.fill
+                } else {
+                    c.plate.lerp_to_gamma(c.sub, hover(ui, &response))
+                };
+                if active {
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, 2],
+                            blur: 6,
+                            spread: 0,
+                            color: Color32::from_black_alpha(20),
+                        }
+                        .as_shape(button, 12.0),
+                    );
+                }
+                ui.painter().rect_filled(button, 12.0, bg);
+                focus_ring(ui, &response, 12.0);
+                let truncated = label(
+                    ui,
+                    button.shrink2(vec2(6.0, 0.0)),
+                    text,
+                    font.clone(),
+                    if active { c.ink } else { c.dim },
+                    true,
+                );
+                response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, text));
+                if response.clicked() {
+                    selected = Some(i);
+                }
+                if response.gained_focus() {
+                    response.scroll_to_me(None);
+                }
+                if truncated {
+                    response.on_hover_text(text);
+                }
+            }
+        });
+    });
+    selected
+}
+
+fn display_view(ui: &mut Ui, preferences: &mut Preferences, actions: &mut Vec<Action>) {
+    header(ui, "Display", None, actions);
+    heading(ui, "Window size", true);
+    let sizes = ["Desktop", "Compact"];
+    let compact = preferences.size(ui.input(|i| i.viewport().monitor_size)).x == 400.0;
+    if let Some(index) = segments(ui, "sizes", &sizes, sizes[usize::from(compact)], false) {
+        preferences.compact = Some(index == 1);
+    }
+    heading(ui, "Theme", true);
+    let themes = ["Dark", "Light"];
+    if let Some(index) = segments(ui, "themes", &themes, themes[usize::from(preferences.light)], false) {
+        preferences.light = index == 1;
+    }
 }
 
 fn text_field(
@@ -693,9 +897,11 @@ fn text_field(
         .id(Id::new(id))
         .frame(false)
         .font(font)
-        .text_color(look::TEXT)
-        .hint_text(RichText::new(hint).color(look::DIM))
+        .text_color(palette(ui).ink)
+        .hint_text(RichText::new(hint).color(palette(ui).dim))
         .desired_width(rect.width())
+        .min_size(rect.size())
+        .vertical_align(Align::Center)
         .margin(Margin::ZERO)
         .password(password)
         .show(&mut child)
@@ -703,9 +909,13 @@ fn text_field(
 
 fn ghost(ui: &Ui, output: &egui::text_edit::TextEditOutput, rest: &str, font: egui::FontId) {
     let pos = output.galley_pos + vec2(output.galley.rect.width() + 2.0, 0.0);
-    ui.painter()
-        .with_clip_rect(output.text_clip_rect)
-        .text(pos, Align2::LEFT_TOP, rest, font, look::GHOST);
+    ui.painter().with_clip_rect(output.text_clip_rect).text(
+        pos,
+        Align2::LEFT_TOP,
+        rest,
+        font,
+        palette(ui).dim.gamma_multiply(0.7),
+    );
 }
 
 struct SearchBar {
@@ -724,7 +934,7 @@ fn search_bar(
     actions: &mut Vec<Action>,
 ) -> SearchBar {
     let entry = query.clone();
-    let searching = ui.memory(|m| m.focused().is_none_or(|id| id == Id::new(SEARCH)));
+    let searching = *focus_search || ui.memory(|m| m.focused().is_none_or(|id| id == Id::new(SEARCH)));
     if searching && ui.input(|i| i.key_pressed(Key::Tab)) {
         let top = search::search(query, projects, secrets)
             .into_iter()
@@ -746,28 +956,54 @@ fn search_bar(
         )
     });
 
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-    let plus = Rect::from_min_size(pos2(bar.right() - 42.0, bar.top()), vec2(42.0, 42.0));
-    let field = Rect::from_min_max(bar.min, pos2(plus.left() - 8.0, bar.bottom()));
+    if up || down {
+        ui.memory_mut(|m| m.move_focus(FocusDirection::None));
+    }
+    let s = scale(ui);
+    let colors = palette(ui);
+    let side = s(56.0, 64.0);
+    let (bar, _) = full_width(ui, side, Sense::hover());
+    let plus = right_square(bar, side, 0.0);
+    let field = Rect::from_min_max(bar.min, pos2(plus.left() - 10.0, bar.bottom()));
     let backing = ui.painter().add(Shape::Noop);
-    look::icon(ui.painter(), Icon::Search, look::at(field, 21.0), 18.0, look::DIM);
-    let text_rect = Rect::from_min_max(
-        pos2(field.left() + 39.0, field.top()),
-        pos2(field.right() - 12.0, field.bottom()),
-    );
-    let output = text_field(ui, text_rect, SEARCH, query, "Search", look::ui(15.0), false);
-    if *focus_search {
-        output.response.request_focus();
+    let search = Rect::from_min_size(field.min, vec2(49.0, side));
+    look::icon(ui.painter(), Icon::Search, look::at(field, 26.5), 23.0, colors.dim);
+    let more = right_square(field, 44.0, 4.0);
+    let text_rect = Rect::from_min_max(pos2(search.right(), field.top()), pos2(more.left(), field.bottom()));
+    let font = look::ui(s(21.0, 23.0));
+    if *focus_search
+        || ui
+            .interact(
+                search,
+                Id::new("focus-search"),
+                Sense::click() - Sense::focusable_noninteractive(),
+            )
+            .clicked()
+    {
+        ui.memory_mut(|m| m.request_focus(Id::new(SEARCH)));
         *focus_search = false;
     }
+    let output = text_field(ui, text_rect, SEARCH, query, "Search", font.clone(), false);
     ui.painter()
-        .set(backing, look::field(field, output.response.has_focus()));
+        .set(backing, look::field(ui, field, output.response.has_focus()));
+    if icon_button(
+        ui,
+        more,
+        Id::new("display"),
+        Icon::More,
+        "Display settings",
+        Button::Quiet,
+    )
+    .clicked()
+    {
+        actions.push(Action::Display);
+    }
     if *query != entry {
         *selected = 0;
     }
     let hits = search::search(query, projects, secrets);
     if let Some(rest) = hits.first().and_then(|hit| search::completion(query, hit.name())) {
-        ghost(ui, &output, rest, look::ui(15.0));
+        ghost(ui, &output, rest, font);
     }
     if down && *selected + 1 < hits.len() {
         *selected += 1;
@@ -777,18 +1013,13 @@ fn search_bar(
     }
     *selected = (*selected).min(hits.len().saturating_sub(1));
 
-    let plus_response = ui.interact(plus, Id::new("plus"), Sense::click());
-    primary(ui, plus, &plus_response, Icon::Plus);
-    if named(plus_response, "Add a secret")
-        .on_hover_text("Add a secret")
-        .clicked()
-    {
+    if icon_button(ui, plus, Id::new("plus"), Icon::Plus, "Add a secret", Button::Primary).clicked() {
         actions.push(Action::OpenAdd);
     }
     SearchBar {
         hits,
         enter,
-        moved: up || down,
+        moved: up || down || *query != entry,
     }
 }
 
@@ -806,204 +1037,364 @@ fn home_view(
 
     if let Some(problem) = problem {
         ui.add_space(16.0);
-        ui.label(RichText::new(problem).color(look::DIM).font(look::ui(13.0)));
+        ui.label(RichText::new(problem).color(palette(ui).dim).font(look::ui(13.0)));
         return;
     }
     let Some(open) = open else {
         return;
     };
-    let open_hit = |hit: &Hit| match hit {
-        Hit::Project(project) => Action::OpenProject {
-            project: project.clone(),
-            env: None,
-            highlight: None,
-        },
-        Hit::Secret { project, name } => Action::OpenProject {
-            project: project.clone(),
-            env: open.secret_env.get(&(project.clone(), name.clone())).cloned(),
-            highlight: Some(name.clone()),
-        },
+    let open_hit = |hit: &Hit| {
+        let (project, name, env) = destination(hit, &open.secret_env, &open.envs);
+        Action::OpenProject {
+            project: project.to_owned(),
+            env: Some(env.to_owned()),
+            highlight: name.map(str::to_owned),
+        }
     };
     if enter && let Some(hit) = hits.get(*selected) {
         actions.push(open_hit(hit));
     }
-
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if query.is_empty() {
-            let (now, offset) = now_and_offset();
-            for (group, projects) in groups::arrange(&open.projects, &open.usage, now, offset) {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(group.label()).font(look::ui(12.0)).color(look::DIM));
-                });
-                for project in projects {
-                    if project_card(ui, &project, None, false).clicked() {
-                        actions.push(Action::OpenProject {
-                            project,
-                            env: None,
-                            highlight: None,
-                        });
-                    }
+    if query.is_empty() {
+        ScrollArea::vertical()
+            .id_salt("projects")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if let Some(project) = projects_view(ui, projects, &open.usage, &open.marks) {
+                    actions.push(Action::OpenProject {
+                        project,
+                        env: None,
+                        highlight: None,
+                    });
                 }
-            }
-        } else {
-            ui.add_space(8.0);
-            for (i, hit) in hits.iter().enumerate() {
-                let response = match hit {
-                    Hit::Project(project) => project_card(ui, project, None, i == *selected),
-                    Hit::Secret { project, name } => project_card(ui, project, Some(name), i == *selected),
+            });
+        return;
+    }
+    ui.add_space(14.0);
+    if hits.is_empty() {
+        empty(ui, "No matches");
+        return;
+    }
+    ScrollArea::vertical()
+        .id_salt("search-results")
+        .auto_shrink(false)
+        .show_rows(ui, scale(ui)(68.0, 75.0), hits.len(), |ui, range| {
+            for i in range.clone() {
+                let (project, name, env) = destination(&hits[i], &open.secret_env, &open.envs);
+                let detail = if name.is_some() {
+                    Detail::Secret { project, env }
+                } else {
+                    Detail::Subtitle(env)
                 };
-                if i == *selected && moved {
-                    response.scroll_to_me(None);
-                }
+                let response = project_row(
+                    ui,
+                    open.marks[project],
+                    name.unwrap_or(project),
+                    Some(detail),
+                    i == *selected,
+                    false,
+                );
                 if response.clicked() {
-                    actions.push(open_hit(hit));
+                    actions.push(open_hit(&hits[i]));
                 }
             }
-        }
-    });
+            if moved {
+                let height = scale(ui)(68.0, 75.0);
+                let pos = pos2(
+                    ui.max_rect().left(),
+                    ui.max_rect().top() + height * (*selected as f32 - range.start as f32),
+                );
+                ui.scroll_to_rect(Rect::from_min_size(pos, vec2(ui.available_width(), height)), None);
+            }
+        });
 }
 
-fn chip(ui: &mut Ui, text: &str, on: bool) -> Response {
-    let font = look::ui(13.0);
-    let color = if on { look::CHIP_ON_TEXT } else { look::DIM };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-    let size = galley.size() + vec2(22.0, 10.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if on {
-        look::CHIP_ON
-    } else {
-        look::CARD.lerp_to_gamma(look::CARD2, hover(ui, &response))
+fn destination<'a>(
+    hit: &'a Hit,
+    secret_env: &'a BTreeMap<(String, String), String>,
+    envs: &'a BTreeMap<String, Vec<String>>,
+) -> (&'a str, Option<&'a str>, &'a str) {
+    let (project, name) = match hit {
+        Hit::Project(project) => (project, None),
+        Hit::Secret { project, name } => (project, Some(name)),
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(255), fill);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    named(response, text)
+    let env = name
+        .and_then(|name| secret_env.get(&(project.clone(), name.clone())))
+        .map_or_else(|| default_env(envs, project), String::as_str);
+    (project, name.map(String::as_str), env)
 }
 
-fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        if back_button(ui) {
-            actions.push(Action::Home);
-        }
-        let (mono, _) = ui.allocate_exact_size(vec2(36.0, 42.0), Sense::hover());
-        look::monogram(
-            ui.painter(),
-            Rect::from_center_size(mono.center(), vec2(36.0, 36.0)),
-            &view.project,
-        );
-        ui.label(RichText::new(&view.project).font(look::ui(17.0)).color(look::TEXT));
-    });
-    ui.add_space(6.0);
-    if view.envs.len() > 1 {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for env in &view.envs {
-                if chip(ui, env, *env == view.env).clicked() && *env != view.env {
-                    actions.push(Action::Env(env.clone()));
+fn default_env<'a>(envs: &'a BTreeMap<String, Vec<String>>, project: &str) -> &'a str {
+    let options = envs.get(project).map(Vec::as_slice).unwrap_or_default();
+    if options.is_empty() || options.iter().any(|e| e == "dev") {
+        "dev"
+    } else {
+        &options[0]
+    }
+}
+
+fn empty(ui: &mut Ui, message: &str) {
+    ui.add_space(30.0);
+    ui.label(RichText::new(message).font(look::ui(18.0)).color(palette(ui).dim));
+}
+
+fn divider(ui: &Ui, rect: Rect) {
+    ui.painter().line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0_f32, palette(ui).rule),
+    );
+}
+
+fn row_fill(ui: &Ui, rect: Rect, selected: bool, hover: f32) -> Color32 {
+    let c = palette(ui);
+    let bg = if selected {
+        c.active
+    } else {
+        c.bg.lerp_to_gamma(c.sub, hover)
+    };
+    let edge = if selected {
+        Stroke::new(1.0_f32, c.blue)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(rect, 15.0, bg, edge, StrokeKind::Inside);
+    bg
+}
+
+fn projects_view(ui: &mut Ui, projects: &[String], usage: &Usage, marks: &BTreeMap<String, Mark>) -> Option<String> {
+    let c = palette(ui);
+    let s = scale(ui);
+    let (recent, earlier) = groups::arrange(projects, usage);
+    if projects.is_empty() {
+        empty(ui, "Use + to add your first secret");
+        return None;
+    }
+    let mut chosen = None;
+    if !recent.is_empty() {
+        heading(ui, "Recent", false);
+        let gap = s(10.0, 12.0);
+        let width = (ui.available_width() - 2.0 * gap) / 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for project in &recent {
+                let (tile, response) = ui.allocate_exact_size(vec2(width, s(111.0, 133.0)), Sense::click());
+                let bg = c.plate.lerp_to_gamma(c.sub, hover(ui, &response));
+                let radius = s(20.0, 23.0);
+                ui.painter().rect(
+                    tile,
+                    radius,
+                    bg,
+                    Stroke::new(1.0_f32, Color32::from_gray(128).gamma_multiply(0.11)),
+                    StrokeKind::Inside,
+                );
+                focus_ring(ui, &response, radius);
+                let center = tile.center() - vec2(0.0, s(17.0, 19.0));
+                look::mark(ui, center, s(45.0, 52.0), marks[*project], bg);
+                let text = Rect::from_center_size(tile.center() + vec2(0.0, s(28.5, 33.0)), vec2(width - 8.0, 32.0));
+                let clipped = label(ui, text, project, look::semibold(s(18.0, 20.0)), c.ink, true);
+                let response = named(response, project);
+                if response.clicked() {
+                    chosen = Some((*project).to_owned());
+                }
+                if clipped {
+                    response.on_hover_text(*project);
                 }
             }
         });
-        ui.add_space(2.0);
     }
-    if view.names.is_empty() {
-        ui.add_space(8.0);
-        ui.label(RichText::new("No secrets yet").font(look::ui(13.0)).color(look::DIM));
-        return;
-    }
-    let mut repaint_in: Option<Duration> = None;
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for name in &view.names {
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-            let highlighted = view.highlight.as_deref() == Some(name.as_str());
-            let painter = ui.painter();
-            if highlighted {
-                look::surface(painter, row, look::CARD2, Edge::Selected);
-                if view.scroll_to_highlight {
-                    ui.scroll_to_rect(row, Some(Align::Center));
-                    view.scroll_to_highlight = false;
-                }
-            } else {
-                look::surface(painter, row, look::CARD, Edge::Hairline);
-            }
-            let copy = Rect::from_center_size(pos2(row.right() - 8.0 - 17.0, row.center().y), vec2(34.0, 34.0));
-            let eye = copy.translate(vec2(-44.0, 0.0));
-            let text = Rect::from_min_max(
-                pos2(row.left() + 14.0, row.top()),
-                pos2(eye.left() - 10.0, row.bottom()),
-            );
-            let clip = painter.with_clip_rect(text);
-            clip.text(
-                pos2(text.left(), row.top() + 10.0),
-                Align2::LEFT_TOP,
-                name,
-                look::ui(12.0),
-                look::DIM,
-            );
-            let revealed = view.revealed.get(name);
-            let (shown, spacing) = match revealed {
-                Some(value) => (value.as_str(), 0.0),
-                None => (MASK, 1.0),
-            };
-            let job = LayoutJob::single_section(
-                shown.to_owned(),
-                TextFormat {
-                    font_id: look::mono(14.0),
-                    color: look::TEXT,
-                    extra_letter_spacing: spacing,
-                    ..Default::default()
-                },
-            );
-            clip.galley(pos2(text.left(), row.top() + 28.0), clip.layout_job(job), look::TEXT);
-
-            let eye_response = ui.interact(eye, Id::new(("eye", name)), Sense::click());
-            let on = revealed.is_some();
-            icon_fill(ui, eye, &eye_response, 9.0, Color32::TRANSPARENT, look::CARD2, on);
-            look::icon(
-                ui.painter(),
-                Icon::Eye,
-                eye.center(),
-                18.0,
-                if on { look::TEXT } else { look::DIM },
-            );
-            let verb = if on { "Hide" } else { "Show" };
-            if named(eye_response, &format!("{verb} {name}"))
-                .on_hover_text(verb)
-                .clicked()
-            {
-                actions.push(Action::Reveal(name.clone()));
-            }
-
-            let copy_response = ui.interact(copy, Id::new(("copy", name)), Sense::click());
-            icon_fill(ui, copy, &copy_response, 9.0, Color32::TRANSPARENT, look::CARD2, false);
-            let ticked = view.copied.get(name).map(Instant::elapsed).filter(|e| *e < TICK);
-            match ticked {
-                Some(elapsed) => {
-                    look::icon(ui.painter(), Icon::Check, copy.center(), 18.0, look::OK);
-                    let left = TICK - elapsed;
-                    repaint_in = Some(repaint_in.map_or(left, |r| r.min(left)));
-                }
-                None => look::icon(ui.painter(), Icon::Copy, copy.center(), 18.0, look::DIM),
-            }
-            if named(copy_response, &format!("Copy {name}"))
-                .on_hover_text("Copy; the clipboard clears in 30 s")
-                .clicked()
-            {
-                actions.push(Action::Copy(name.clone()));
+    if !earlier.is_empty() {
+        heading(ui, if recent.is_empty() { "Projects" } else { "Earlier" }, false);
+        for (i, project) in earlier.into_iter().enumerate() {
+            if project_row(ui, marks[project], project, None, false, i > 0).clicked() {
+                chosen = Some(project.to_owned());
             }
         }
-    });
-    if let Some(after) = repaint_in {
-        ui.ctx().request_repaint_after(after);
+    }
+    chosen
+}
+
+enum Detail<'a> {
+    Secret { project: &'a str, env: &'a str },
+    Subtitle(&'a str),
+}
+
+fn project_row(
+    ui: &mut Ui,
+    mark: Mark,
+    name: &str,
+    detail: Option<Detail<'_>>,
+    selected: bool,
+    rule: bool,
+) -> Response {
+    let c = palette(ui);
+    let s = scale(ui);
+    let height = if detail.is_some() { s(68.0, 75.0) } else { s(54.0, 64.0) };
+    let (row, response) = full_width(ui, height, Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(row) {
+        return response;
+    }
+    let bg = row_fill(ui, row, selected, hover(ui, &response));
+    if rule {
+        divider(ui, row);
+    }
+    focus_ring(ui, &response, 15.0);
+    let side = s(28.0, 32.0);
+    let icon = look::at(row, if detail.is_some() { 10.0 } else { 8.0 } + side / 2.0);
+    look::mark(ui, icon, side, mark, bg);
+    look::icon(
+        ui.painter(),
+        Icon::Next,
+        pos2(row.right() - 18.0, row.center().y),
+        19.0,
+        c.dim,
+    );
+    let mut text = row;
+    text.set_left(icon.x + side / 2.0 + 14.0);
+    text.set_right(row.right() - 36.0);
+    let mut font = look::semibold(s(19.0, 21.0));
+    let mut title = name.to_owned();
+    let mut clipped = false;
+    if let Some(info) = detail {
+        text.set_bottom(row.center().y + 1.0);
+        let meta = Rect::from_min_max(
+            pos2(text.left(), row.center().y + 3.0),
+            pos2(text.right(), row.center().y + 25.0),
+        );
+        text.set_top(row.center().y - 24.0);
+        match info {
+            Detail::Subtitle(subtitle) => {
+                clipped = label(ui, meta, subtitle, look::ui(14.0), c.dim, false);
+                title = format!("{name} · {subtitle}");
+            }
+            Detail::Secret { project, env } => {
+                font = look::key(s(16.0, 18.0));
+                title = format!("{name} · {project} · {env}");
+                let detail = format!("{project} · {env}");
+                let meta_font = look::ui(14.0);
+                let width = |text: &str| {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), meta_font.clone(), c.dim)
+                        .size()
+                        .x
+                };
+                if width(&detail) <= meta.width() {
+                    label(ui, meta, &detail, meta_font, c.dim, false);
+                } else {
+                    let suffix = format!(" · {env}");
+                    let split = meta.right() - width(&suffix).min(meta.width() * 0.55);
+                    let project_rect = Rect::from_min_max(meta.min, pos2(split, meta.bottom()));
+                    let env_rect = Rect::from_min_max(pos2(split, meta.top()), meta.max);
+                    label(ui, project_rect, project, meta_font.clone(), c.dim, false);
+                    label(ui, env_rect, &suffix, meta_font, c.dim, false);
+                    clipped = true;
+                }
+            }
+        }
+    }
+    clipped |= label(ui, text, name, font, c.ink, false);
+    let response = named(response, &title);
+    if clipped {
+        response.on_hover_text(title)
+    } else {
+        response
     }
 }
 
-fn field_box(ui: &mut Ui) -> (Rect, ShapeIdx) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    (rect, ui.painter().add(Shape::Noop))
+fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) {
+    let c = palette(ui);
+    let s = scale(ui);
+    header(ui, &view.project, Some(view.mark), actions);
+    ui.add_space(s(16.0, 20.0));
+    let opening = std::mem::take(&mut view.opening);
+    if let Some(i) = segments(ui, ("environments", &view.project), &view.envs, &view.env, opening)
+        && view.envs[i] != view.env
+    {
+        actions.push(Action::Env(view.envs[i].clone()));
+    }
+    ui.add_space(s(11.0, 14.0));
+    if view.names.is_empty() {
+        empty(ui, "No secrets yet");
+        return;
+    }
+    let mut repaint_in: Option<Duration> = None;
+    let padding = s(7.0, 10.0);
+    let gap = s(5.0, 8.0);
+    let side = s(48.0, 54.0);
+    let text_width = ui.available_width() - 2.0 * (padding + gap) - 44.0 - side;
+    ScrollArea::vertical()
+        .id_salt(("keys", &view.project, &view.env))
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let mut previous_selected = false;
+            for (i, name) in view.names.iter().enumerate() {
+                let selected = view.highlight.as_ref() == Some(name);
+                let revealed = view.revealed.get(name);
+                let mut job = LayoutJob::simple(name.clone(), look::key(s(16.0, 18.0)), c.ink, text_width);
+                job.wrap.break_anywhere = true;
+                let key = ui.painter().layout_job(job);
+                let key_height = s(73.0, 86.0).max(key.size().y + 18.0);
+                let value = revealed.map(|value| {
+                    ui.painter().layout(
+                        value.to_string(),
+                        look::mono(14.0),
+                        c.dim,
+                        ui.available_width() - 2.0 * padding,
+                    )
+                });
+                let height = key_height + value.as_ref().map_or(0.0, |v| v.size().y + 9.0);
+                let (row, _) = full_width(ui, height, Sense::hover());
+                let key_row = Rect::from_min_size(row.min, vec2(row.width(), key_height));
+                if selected && opening {
+                    ui.scroll_to_rect(key_row, Some(Align::Center));
+                }
+                if selected {
+                    row_fill(ui, row, true, 0.0);
+                } else if i > 0 && !previous_selected {
+                    divider(ui, row);
+                }
+                previous_selected = selected;
+                let copy = right_square(key_row, side, padding);
+                let show = right_square(key_row, 44.0, padding + side + gap);
+                let pos = pos2(row.left() + padding, key_row.center().y - key.size().y / 2.0);
+                let clip = ui.painter_at(row);
+                clip.galley(pos, key, c.ink);
+                if let Some(value) = value {
+                    clip.galley(pos2(pos.x, key_row.bottom()), value, c.dim);
+                }
+                if eye(ui, show, name, revealed.is_some()) {
+                    actions.push(Action::Reveal(name.clone()));
+                }
+                let (icon, kind, verb) =
+                    if let Some(elapsed) = view.copied.get(name).map(Instant::elapsed).filter(|e| *e < TICK) {
+                        let left = TICK - elapsed;
+                        repaint_in = Some(repaint_in.map_or(left, |r| r.min(left)));
+                        (Icon::Check, Button::Done, "Copied")
+                    } else {
+                        (
+                            Icon::Copy,
+                            if selected { Button::Accent } else { Button::Raised },
+                            "Copy",
+                        )
+                    };
+                if icon_button(
+                    ui,
+                    copy,
+                    Id::new(("copy", name)),
+                    icon,
+                    &format!("{verb} {name} · Clipboard clears in 30 s"),
+                    kind,
+                )
+                .clicked()
+                {
+                    actions.push(Action::Copy(name.clone()));
+                }
+            }
+        });
+    if let Some(after) = repaint_in {
+        ui.ctx().request_repaint_after(after);
+    }
 }
 
 fn project_matches(projects: &[String], typed: &str) -> Vec<String> {
@@ -1016,131 +1407,35 @@ fn project_matches(projects: &[String], typed: &str) -> Vec<String> {
         .collect()
 }
 
-fn field_error(ui: &mut Ui, add: &AddView, field: Field) {
-    if let Some((f, message, at)) = &add.error
-        && *f == field
-        && at.elapsed() < NOTICE
-    {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(message).font(look::ui(12.0)).color(look::ERROR));
-        });
-        ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
-    }
-}
-
-fn add_view(ui: &mut Ui, open: Option<&Open>, add: &mut AddView, actions: &mut Vec<Action>) {
-    let Some(open) = open else {
-        return;
-    };
-    if back_button(ui) {
-        actions.push(Action::Home);
-    }
-    ui.add_space(6.0);
-    let focused = |ui: &Ui, id: &str| ui.memory(|m| m.has_focus(Id::new(id)));
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-    if focused(ui, ADD_PROJECT) && ui.input(|i| i.key_pressed(Key::Tab)) {
-        let top = project_matches(&open.projects, &add.project)
-            .into_iter()
-            .next()
-            .filter(|top| search::completion(&add.project, top).is_some());
-        if let Some(top) = top
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-        {
-            add.project = top;
-            move_cursor_to_end(ui.ctx(), ADD_PROJECT, add.project.chars().count());
-            ui.memory_mut(|m| m.move_focus(FocusDirection::None));
-        }
-    }
-
-    let is_new = |project: &str| !project.trim().is_empty() && !open.projects.iter().any(|p| p == project.trim());
-    let (rect, backing) = field_box(ui);
-    let down = Rect::from_center_size(pos2(rect.right() - 12.0 - 9.0, rect.center().y), vec2(28.0, 28.0));
-    let down_response = ui.interact(down, Id::new("pick-project"), Sense::click());
-    look::icon(ui.painter(), Icon::Down, down.center(), 18.0, look::DIM);
-    if named(down_response, "Projects").on_hover_text("Projects").clicked() {
-        add.picking = !add.picking;
-    }
-    let new_label = ui
-        .painter()
-        .layout_no_wrap("new".to_owned(), look::ui(13.0), look::CHIP_ON_TEXT);
-    let chip = Rect::from_min_size(
-        pos2(
-            down.left() - 4.0 - new_label.size().x - 22.0,
-            rect.center().y - new_label.size().y / 2.0 - 5.0,
-        ),
-        new_label.size() + vec2(22.0, 10.0),
-    );
-    let was_new = is_new(&add.project);
-    let right = if was_new { chip.left() - 8.0 } else { down.left() - 4.0 };
-    let text_rect = Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(right, rect.bottom()));
-    let output = text_field(
-        ui,
-        text_rect,
-        ADD_PROJECT,
-        &mut add.project,
-        "Project",
-        look::ui(15.0),
-        false,
-    );
-    if add.focus == Some(Field::Project) {
-        output.response.request_focus();
-        add.focus = None;
-    }
-    ui.painter()
-        .set(backing, look::field(rect, output.response.has_focus()));
-    let show_chip = is_new(&add.project);
-    if show_chip != was_new {
-        ui.ctx().request_repaint();
-    }
-    if show_chip {
-        ui.painter().rect_filled(chip, CornerRadius::same(255), look::CHIP_ON);
-        ui.painter()
-            .galley(chip.center() - new_label.size() / 2.0, new_label, look::CHIP_ON_TEXT);
-    }
-    let matches = project_matches(&open.projects, &add.project);
-    if output.response.has_focus()
-        && let Some(rest) = matches.first().and_then(|top| search::completion(&add.project, top))
-    {
-        ghost(ui, &output, rest, look::ui(15.0));
-    }
-    if output.response.lost_focus() && enter {
-        add.focus = Some(Field::Name);
-    }
-    field_error(ui, add, Field::Project);
+fn add_view(
+    ui: &mut Ui,
+    projects: &[String],
+    marks: &BTreeMap<String, Mark>,
+    add: &mut AddView,
+    actions: &mut Vec<Action>,
+) {
+    let c = palette(ui);
+    let s = scale(ui);
+    let height = s(58.0, 68.0);
+    header(ui, "Add secret", None, actions);
+    heading(ui, "Project · dev", true);
+    let (project, _) = full_width(ui, height, Sense::hover());
+    project_field(ui, project, projects, marks, add);
     if add.picking {
-        for project in matches.iter().take(6) {
-            let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-            let fill = look::CARD.lerp_to_gamma(look::CARD2, hover(ui, &response));
-            ui.painter().rect_filled(row, look::RADIUS, fill);
-            look::monogram(
-                ui.painter(),
-                Rect::from_min_size(pos2(row.left() + 8.0, row.top() + 6.0), vec2(28.0, 28.0)),
-                project,
-            );
-            ui.painter().text(
-                look::at(row, 46.0),
-                Align2::LEFT_CENTER,
-                project,
-                look::ui(14.0),
-                look::TEXT,
-            );
-            if named(response, project).clicked() {
-                add.project.clone_from(project);
-                add.picking = false;
-                add.focus = Some(Field::Name);
-            }
-        }
+        return;
     }
 
-    let (rect, backing) = field_box(ui);
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    heading(ui, "Name", true);
+    let (name, _) = full_width(ui, height, Sense::hover());
+    let backing = ui.painter().add(Shape::Noop);
     let output = text_field(
         ui,
-        rect.shrink2(vec2(12.0, 0.0)),
+        name.shrink2(vec2(15.0, 0.0)),
         ADD_NAME,
         &mut add.name,
         "Name",
-        look::ui(15.0),
+        look::key(s(16.0, 18.0)),
         false,
     );
     if add.focus == Some(Field::Name) {
@@ -1148,62 +1443,28 @@ fn add_view(ui: &mut Ui, open: Option<&Open>, add: &mut AddView, actions: &mut V
         add.focus = None;
     }
     ui.painter()
-        .set(backing, look::field(rect, output.response.has_focus()));
+        .set(backing, look::field(ui, name, output.response.has_focus()));
     if output.response.lost_focus() && enter {
         add.focus = Some(Field::Value);
     }
-    field_error(ui, add, Field::Name);
 
-    let (rect, backing) = field_box(ui);
-    let dice = Rect::from_center_size(pos2(rect.right() - 6.0 - 17.0, rect.center().y), vec2(34.0, 34.0));
-    let eye = dice.translate(vec2(-42.0, 0.0));
-    let eye_response = ui.interact(eye, Id::new("add-eye"), Sense::click());
-    icon_fill(
-        ui,
-        eye,
-        &eye_response,
-        9.0,
-        Color32::TRANSPARENT,
-        look::CARD2,
-        add.reveal,
-    );
-    look::icon(
-        ui.painter(),
-        Icon::Eye,
-        eye.center(),
-        18.0,
-        if add.reveal { look::TEXT } else { look::DIM },
-    );
-    let verb = if add.reveal { "Hide" } else { "Show" };
-    if named(eye_response, &format!("{verb} value"))
-        .on_hover_text(verb)
-        .clicked()
-    {
-        add.reveal = !add.reveal;
-    }
-    let dice_response = ui.interact(dice, Id::new("add-dice"), Sense::click());
-    icon_fill(ui, dice, &dice_response, 9.0, Color32::TRANSPARENT, look::CARD2, false);
-    look::icon(ui.painter(), Icon::Dice, dice.center(), 18.0, look::TEXT);
-    if named(dice_response, "Generate a value")
-        .on_hover_text("Generate")
-        .clicked()
-    {
-        actions.push(Action::Generate);
-    }
-    let text_rect = Rect::from_min_max(
-        pos2(rect.left() + 12.0, rect.top()),
-        pos2(eye.left() - 8.0, rect.bottom()),
-    );
+    heading(ui, "Value", true);
+    let (value, _) = full_width(ui, height, Sense::hover());
+    let backing = ui.painter().add(Shape::Noop);
+    let dice = right_square(value, s(46.0, 54.0), s(6.0, 7.0));
+    let show = right_square(value, 44.0, dice.width() + 12.0);
+    let mut text = value.shrink2(vec2(15.0, 0.0));
+    text.set_right(show.left() - 4.0);
     if ui.memory(|m| m.has_focus(Id::new(ADD_VALUE))) {
         ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Copy | Event::Cut)));
     }
     let output = text_field(
         ui,
-        text_rect,
+        text,
         ADD_VALUE,
         &mut *add.value,
         "Value",
-        look::mono(14.0),
+        look::mono(s(16.0, 18.0)),
         !add.reveal,
     );
     if add.focus == Some(Field::Value) {
@@ -1211,17 +1472,190 @@ fn add_view(ui: &mut Ui, open: Option<&Open>, add: &mut AddView, actions: &mut V
         add.focus = None;
     }
     ui.painter()
-        .set(backing, look::field(rect, output.response.has_focus()));
+        .set(backing, look::field(ui, value, output.response.has_focus()));
+    if eye(ui, show, "value", add.reveal) {
+        add.reveal = !add.reveal;
+    }
+    if icon_button(
+        ui,
+        dice,
+        Id::new("add-dice"),
+        Icon::Dice,
+        "Generate a value",
+        Button::Accent,
+    )
+    .clicked()
+    {
+        actions.push(Action::Generate);
+    }
     let submit = output.response.lost_focus() && enter;
-    field_error(ui, add, Field::Value);
-
-    ui.add_space(6.0);
-    let (save, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    primary(ui, save, &response, Icon::Check);
-    if named(response, "Save to dev").on_hover_text("Save to dev").clicked() || submit {
+    let save_height = s(56.0, 66.0);
+    ui.add_space((ui.available_height() - save_height).max(4.0));
+    let (save, _) = full_width(ui, save_height, Sense::hover());
+    if icon_button(ui, save, Id::new("save"), Icon::Plus, "Save to dev", Button::Primary).clicked() || submit {
         actions.push(Action::Save);
     }
-    field_error(ui, add, Field::Save);
+    if let Some((field, message, at)) = &add.error
+        && at.elapsed() < NOTICE
+    {
+        let target = match field {
+            Field::Project => project,
+            Field::Name => name,
+            Field::Value => value,
+            Field::Save => save,
+        };
+        ui.painter()
+            .rect_stroke(target, 16.0, Stroke::new(1.5_f32, c.rose), StrokeKind::Inside);
+        let mut area = ui.max_rect();
+        area.set_bottom(save.top() - 8.0);
+        notice(ui, area, message);
+        ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
+    }
+}
+
+fn project_field(ui: &mut Ui, rect: Rect, projects: &[String], marks: &BTreeMap<String, Mark>, add: &mut AddView) {
+    let c = palette(ui);
+    let id = Id::new(ADD_PROJECT);
+    let backing = ui.painter().add(Shape::Noop);
+    let arrow = right_square(rect, 44.0, 6.0);
+    let mut input = rect;
+    input.set_left(rect.left() + 53.0);
+    input.set_right(arrow.left() - 4.0);
+    if add.focus == Some(Field::Project) {
+        ui.memory_mut(|m| m.request_focus(id));
+        add.focus = None;
+    }
+    let focused = ui.memory(|m| m.has_focus(id));
+    let (up, down, enter, tab) = ui.input_mut(|i| {
+        (
+            focused && i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            focused && i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            focused && i.consume_key(Modifiers::NONE, Key::Enter),
+            focused && i.key_pressed(Key::Tab) && i.modifiers.is_none(),
+        )
+    });
+    if up || down {
+        ui.memory_mut(|m| m.move_focus(FocusDirection::None));
+    }
+    if tab
+        && let Some(top) = project_matches(projects, &add.project).first()
+        && search::completion(&add.project, top).is_some()
+    {
+        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+        ui.memory_mut(|m| m.move_focus(FocusDirection::None));
+        add.project.clone_from(top);
+        move_cursor_to_end(ui.ctx(), ADD_PROJECT, add.project.chars().count());
+    }
+    let font = look::ui(18.0);
+    let output = text_field(
+        ui,
+        input,
+        ADD_PROJECT,
+        &mut add.project,
+        "Search or create",
+        font.clone(),
+        false,
+    );
+    ui.painter()
+        .set(backing, look::field(ui, rect, output.response.has_focus()));
+    let typed = add.project.trim();
+    let existing = marks.get(typed);
+    let symbol = look::at(rect, 27.0);
+    if let Some(&mark) = existing {
+        look::mark(ui, symbol, 28.0, mark, c.plate);
+    } else if typed.is_empty() {
+        look::icon(ui.painter(), Icon::Search, symbol, 22.0, c.dim);
+    } else {
+        look::icon(ui.painter(), Icon::Plus, symbol, 24.0, c.blue);
+    }
+    let toggle = icon_button(
+        ui,
+        arrow,
+        Id::new("pick-project"),
+        Icon::Down,
+        "Choose project",
+        Button::Quiet,
+    );
+    let was_picking = add.picking;
+    if toggle.clicked() {
+        add.picking = !add.picking;
+        if add.picking {
+            output.response.request_focus();
+        }
+        add.selected = 0;
+    }
+    if output.response.changed() || output.response.clicked() || up || down {
+        add.picking = true;
+        if output.response.changed() {
+            add.selected = 0;
+        }
+    }
+    if tab {
+        add.picking = false;
+    }
+    if !add.picking {
+        if enter {
+            add.focus = Some(Field::Name);
+        }
+        return;
+    }
+    let mut matches = if existing.is_some() {
+        projects.to_vec()
+    } else {
+        project_matches(projects, typed)
+    };
+    if existing.is_none()
+        && output.response.has_focus()
+        && let Some(rest) = matches.first().and_then(|top| search::completion(&add.project, top))
+    {
+        ghost(ui, &output, rest, font);
+    }
+    let new = !typed.is_empty() && existing.is_none();
+    if new {
+        matches.insert(0, typed.to_owned());
+    } else if existing.is_some() && (toggle.clicked() || output.response.clicked() || output.response.changed()) {
+        add.selected = projects.iter().position(|p| p == typed).unwrap_or_default();
+    }
+    if down && (!typed.is_empty() || was_picking) {
+        add.selected += 1;
+    }
+    if up {
+        add.selected = add.selected.saturating_sub(1);
+    }
+    add.selected = add.selected.min(matches.len().saturating_sub(1));
+    let mut choice = None;
+    ui.add_space(10.0);
+    if matches.is_empty() {
+        empty(ui, "Type a new project name");
+    }
+    let mut list = ui.new_child(UiBuilder::new().max_rect(ui.available_rect_before_wrap()));
+    ScrollArea::vertical()
+        .id_salt("chooser")
+        .auto_shrink(false)
+        .show(&mut list, |ui| {
+            for (i, name) in matches.iter().enumerate() {
+                let mark = marks.get(name).copied().unwrap_or_else(|| Mark::for_name(name));
+                let detail = (i == 0 && new).then_some(Detail::Subtitle("New project"));
+                let response = project_row(ui, mark, name, detail, i == add.selected, false);
+                if i == add.selected
+                    && (up || down || output.response.changed() || toggle.clicked() || output.response.clicked())
+                {
+                    response.scroll_to_me(None);
+                }
+                if response.clicked() || (enter && i == add.selected) {
+                    choice = Some(name.clone());
+                }
+            }
+        });
+    if let Some(project) = choice {
+        ui.ctx().request_discard("Project chosen");
+        add.project = project;
+        move_cursor_to_end(ui.ctx(), ADD_PROJECT, add.project.chars().count());
+        add.picking = false;
+        add.selected = 0;
+        add.focus = Some(Field::Name);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn named(response: Response, label: &str) -> Response {
@@ -1235,13 +1669,14 @@ mod tests {
 
     fn demo_view() -> ProjectView {
         ProjectView {
+            mark: Mark::for_name("demo"),
             project: "demo".to_owned(),
             envs: vec!["dev".to_owned()],
             env: "dev".to_owned(),
             names: vec!["TOKEN".to_owned()],
             revealed: BTreeMap::from([("TOKEN".to_owned(), Zeroizing::new("Xk3v9QpL2mRt7wZa".to_owned()))]),
             highlight: None,
-            scroll_to_highlight: false,
+            opening: true,
             copied: BTreeMap::new(),
         }
     }
@@ -1266,6 +1701,226 @@ mod tests {
         assert!(failed("demo", "staging").is_ok());
         assert_eq!(failed("demo", "dev").unwrap_err(), "busy");
         assert!(view.copied.is_empty());
+    }
+
+    fn add_frame(ctx: &egui::Context, add: &mut AddView, events: Vec<Event>, compact: bool) -> Vec<Action> {
+        let projects = ["alpha", "orbit", "orbit-watch"].map(String::from);
+        let marks = monogram::assign(&projects);
+        let prefs = Preferences {
+            compact: Some(compact),
+            light: compact,
+        };
+        ctx.set_theme(prefs.theme());
+        let size = prefs.size(None);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let inner = ui.max_rect().shrink(scale(ui)(18.0, 22.0));
+                ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    add_view(ui, &projects, &marks, add, &mut actions);
+                    if !add.picking {
+                        let save = ctx.read_response(Id::new("save")).unwrap().rect;
+                        assert_eq!(save.bottom(), inner.bottom());
+                        assert_eq!(save.width(), inner.width());
+                        assert!(save.height() >= 56.0);
+                    }
+                });
+            });
+        });
+        actions
+    }
+
+    #[test]
+    fn exact_project_stays_selected_between_typing_and_enter() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut add = AddView::new();
+        add_frame(&ctx, &mut add, vec![Event::Text("orbit".into())], true);
+        add_frame(&ctx, &mut add, vec![], true);
+        add_frame(&ctx, &mut add, vec![key(Key::Enter)], true);
+        assert_eq!(add.project, "orbit");
+        assert!(!add.picking);
+        assert!(ctx.memory(|m| m.has_focus(Id::new(ADD_NAME))));
+    }
+
+    #[test]
+    fn chooser_accepts_new_names_and_keyboard_selection() {
+        for (compact, choose_existing) in [(true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            look::install_fonts(&ctx);
+            let mut add = AddView::new();
+            add_frame(&ctx, &mut add, vec![Event::Text("or".into())], compact);
+            assert!(add.picking);
+            if choose_existing {
+                add_frame(&ctx, &mut add, vec![key(Key::ArrowDown)], compact);
+                assert_eq!(add.selected, 1);
+                assert!(ctx.memory(|m| m.has_focus(Id::new(ADD_PROJECT))));
+            }
+            add_frame(&ctx, &mut add, vec![key(Key::Enter)], compact);
+            assert_eq!(add.project, if choose_existing { "orbit" } else { "or" });
+            add_frame(
+                &ctx,
+                &mut add,
+                vec![Event::Text("TOKEN".into()), key(Key::Enter)],
+                compact,
+            );
+            assert_eq!(add.name, "TOKEN");
+            let actions = add_frame(&ctx, &mut add, vec![key(Key::Enter)], compact);
+            assert!(matches!(actions.as_slice(), [Action::Save]));
+        }
+    }
+
+    #[test]
+    fn search_destination_follows_the_environment_holding_the_key() {
+        let envs = BTreeMap::from([("alpha".to_owned(), vec!["beta".to_owned(), "dev".to_owned()])]);
+        let secret_env = BTreeMap::from([(("alpha".to_owned(), "TOKEN".to_owned()), "beta".to_owned())]);
+        let hit = Hit::Secret {
+            project: "alpha".into(),
+            name: "TOKEN".into(),
+        };
+        assert_eq!(destination(&hit, &secret_env, &envs), ("alpha", Some("TOKEN"), "beta"));
+        assert_eq!(
+            destination(&Hit::Project("alpha".into()), &secret_env, &envs),
+            ("alpha", None, "dev")
+        );
+    }
+
+    #[test]
+    fn compact_results_keep_the_environment_visible_for_long_names() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 460.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut choices = (0..10).map(|i| format!("test-{i}")).collect::<Vec<_>>();
+                choices.push("staging".into());
+                segments(ui, "environments", &choices, "staging", true);
+                project_row(
+                    ui,
+                    Mark::for_name("alpha"),
+                    &"A".repeat(256),
+                    Some(Detail::Secret {
+                        project: &"a".repeat(64),
+                        env: "staging",
+                    }),
+                    true,
+                    false,
+                );
+            });
+        });
+        let visible = output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let Shape::Text(text) = &s.shape
+                    && s.clip_rect.contains_rect(text.visual_bounding_rect())
+                {
+                    return Some(text.galley.text());
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        assert!(visible.contains(&"staging"));
+        assert!(visible.contains(&" · staging"));
+    }
+
+    fn project_frame(ctx: &egui::Context, view: &mut ProjectView, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 460.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| project_view(ui, view, &mut Vec::new()));
+        })
+    }
+
+    #[test]
+    fn revealed_lines_fit_below_the_name() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
+        let value = "first\nsecond\nthird\nfourth";
+        view.revealed.insert("TOKEN".into(), Zeroizing::new(value.into()));
+        let frame = project_frame(&ctx, &mut view, vec![]);
+        let bounds = |name| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => Some((t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (text, clip) = bounds(value);
+        assert!(text.top() > bounds("TOKEN").0.bottom());
+        assert!(clip.contains_rect(text));
+    }
+
+    #[test]
+    fn revealing_a_long_value_keeps_hide_and_copy_beside_the_key() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
+        let buttons =
+            |ctx: &egui::Context| ["eye", "copy"].map(|id| ctx.read_response(Id::new((id, "TOKEN"))).map(|r| r.rect));
+        view.revealed.clear();
+        project_frame(&ctx, &mut view, vec![]);
+        let before = buttons(&ctx);
+        assert!(before.iter().all(Option::is_some));
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        view.revealed
+            .insert("TOKEN".into(), Zeroizing::new("line\n".repeat(100)));
+        project_frame(&ctx, &mut view, vec![]);
+        assert_eq!(buttons(&ctx), before);
+    }
+
+    #[test]
+    fn opening_a_project_keeps_the_active_environment_visible_after_scrolling() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let project = |name: &str| {
+            let mut view = demo_view();
+            view.project = name.into();
+            view.envs.extend((0..6).map(|i| format!("test-{i}")));
+            view
+        };
+        let visible = |view: &mut ProjectView| {
+            project_frame(&ctx, view, vec![]).shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == "dev" && s.clip_rect.contains_rect(t.visual_bounding_rect()))
+            })
+        };
+        let mut first = project("alpha");
+        assert!(visible(&mut first));
+        project_frame(
+            &ctx,
+            &mut first,
+            vec![
+                Event::PointerMoved(pos2(150.0, 98.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-400.0, 0.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..15 {
+            project_frame(&ctx, &mut first, vec![]);
+        }
+        assert!(!visible(&mut first));
+        assert!(visible(&mut project("beta")));
+        assert!(visible(&mut project("alpha")));
     }
 
     fn galleys_left_after(blank_passes: u8) -> usize {
@@ -1349,6 +2004,18 @@ mod tests {
         assert_eq!(hits, ["orbit"]);
         let (hits, enter) = bar.frame(vec![Event::Text("r".to_owned()), key(Key::Enter)]);
         assert_eq!(hits, ["orbit"]);
+        assert!(enter);
+    }
+
+    #[test]
+    fn arrows_keep_search_focus_while_selecting_a_result() {
+        let mut bar = Bar::new();
+        bar.projects.push("omega".to_owned());
+        bar.frame(vec![Event::Text("o".to_owned())]);
+        bar.frame(vec![key(Key::ArrowDown)]);
+        assert_eq!(bar.selected, 1);
+        assert!(bar.ctx.memory(|m| m.has_focus(Id::new(SEARCH))));
+        let (_, enter) = bar.frame(vec![key(Key::Enter)]);
         assert!(enter);
     }
 
