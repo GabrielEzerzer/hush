@@ -6,6 +6,7 @@
 mod app;
 mod instance;
 mod look;
+mod preferences;
 mod window;
 
 use std::process::ExitCode;
@@ -32,10 +33,11 @@ fn main() -> ExitCode {
         _ => None,
     };
 
+    let preferences = preferences::Preferences::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("hush")
-            .with_inner_size([400.0, 460.0])
+            .with_inner_size(preferences.size(None))
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
         "hush",
         options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_theme(preferences.theme());
             look::install_fonts(&cc.egui_ctx);
             look::install_style(&cc.egui_ctx);
             let shared = Shared::new(cc.egui_ctx.clone(), window::Window::of(cc), !hidden);
@@ -73,7 +76,7 @@ fn main() -> ExitCode {
                 i.listen(move || on_launch.summon())
             });
             Ok(Box::new(Resident {
-                app: App::new(shared, home),
+                app: App::new(shared, home, preferences),
                 _hotkey: hotkey,
                 _lock: lock,
             }))

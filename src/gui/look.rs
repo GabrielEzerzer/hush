@@ -2,51 +2,84 @@
 
 use std::sync::Arc;
 
-use eframe::egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape, Shadow};
+use eframe::egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape};
 use eframe::egui::style::ScrollStyle;
 use eframe::egui::{
     Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
-    Vec2, pos2,
+    Ui, Vec2, pos2, vec2,
 };
 
-pub const BG: Color32 = Color32::from_rgb(0x0d, 0x0e, 0x11);
-pub const CARD: Color32 = Color32::from_rgb(0x19, 0x1b, 0x20);
-pub const CARD2: Color32 = Color32::from_rgb(0x23, 0x26, 0x2d);
-pub const LINE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x34);
-pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xee, 0xf2);
-pub const DIM: Color32 = Color32::from_rgb(0x9a, 0x9f, 0xa9);
-pub const GHOST: Color32 = Color32::from_rgb(0x77, 0x7d, 0x8b);
-pub const FIELD: Color32 = Color32::from_rgb(0x15, 0x17, 0x1c);
-pub const PRIMARY: Color32 = Color32::from_rgb(0xaf, 0xa3, 0xfa);
-pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0xc0, 0xb6, 0xff);
-pub const PRIMARY_PRESSED: Color32 = Color32::from_rgb(0x96, 0x89, 0xe3);
-pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x19, 0x17, 0x2a);
-pub const FOCUS: Color32 = Color32::from_rgb(0x75, 0x6e, 0x9e);
-pub const SELECTED: Color32 = Color32::from_rgb(0x56, 0x51, 0x6f);
-pub const OK: Color32 = Color32::from_rgb(0x57, 0xd9, 0xa3);
-pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x8a, 0x9a);
-pub const CHIP_ON: Color32 = Color32::from_rgb(0x30, 0x2d, 0x43);
-pub const CHIP_ON_TEXT: Color32 = Color32::from_rgb(0xd0, 0xc9, 0xf7);
-pub const RADIUS: f32 = 10.0;
+use hushvault::monogram::Mark;
+
 pub const HOVER_SECONDS: f32 = 0.08;
 
-const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
-const SHADOW: Shadow = Shadow {
-    offset: [0, 2],
-    blur: 5,
-    spread: 0,
-    color: Color32::from_black_alpha(65),
+pub struct Palette {
+    pub bg: Color32,
+    pub ink: Color32,
+    pub dim: Color32,
+    pub plate: Color32,
+    pub sub: Color32,
+    pub rule: Color32,
+    pub on: Color32,
+    pub blue: Color32,
+    pub rose: Color32,
+    pub mint: Color32,
+    pub lilac: Color32,
+    pub active: Color32,
+    pub fill: Color32,
+}
+
+const NIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0x07, 0x09, 0x0e),
+    ink: Color32::from_rgb(0xf7, 0xf7, 0xf5),
+    dim: Color32::from_rgb(0xae, 0xb3, 0xbf),
+    plate: Color32::from_rgb(0x14, 0x17, 0x1d),
+    sub: Color32::from_rgb(0x1d, 0x20, 0x27),
+    rule: Color32::from_rgb(0x28, 0x2b, 0x32),
+    on: Color32::from_rgb(0x08, 0x09, 0x0b),
+    blue: Color32::from_rgb(0x8a, 0xad, 0xff),
+    rose: Color32::from_rgb(0xe7, 0xa5, 0xad),
+    mint: Color32::from_rgb(0x71, 0xdc, 0xb1),
+    lilac: Color32::from_rgb(0xb8, 0xaf, 0xf2),
+    active: Color32::from_rgb(0x18, 0x23, 0x35),
+    fill: Color32::from_rgb(0x30, 0x35, 0x40),
 };
-const MONOGRAM_BASE: Color32 = Color32::from_rgb(0x21, 0x23, 0x2a);
+
+const DAY: Palette = Palette {
+    bg: Color32::from_rgb(0xf8, 0xf8, 0xf4),
+    ink: Color32::from_rgb(0x17, 0x18, 0x16),
+    dim: Color32::from_rgb(0x59, 0x5d, 0x62),
+    plate: Color32::from_rgb(0xff, 0xff, 0xff),
+    sub: Color32::from_rgb(0xe9, 0xe9, 0xe4),
+    rule: Color32::from_rgb(0xd8, 0xd9, 0xd3),
+    on: Color32::from_rgb(0xff, 0xff, 0xff),
+    blue: Color32::from_rgb(0x27, 0x4f, 0xa8),
+    rose: Color32::from_rgb(0xa1, 0x41, 0x5a),
+    mint: Color32::from_rgb(0x09, 0x6b, 0x51),
+    lilac: Color32::from_rgb(0x70, 0x52, 0xb3),
+    active: Color32::from_rgb(0xe4, 0xec, 0xfc),
+    fill: Color32::from_rgb(0xff, 0xff, 0xff),
+};
+
+pub fn palette(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode { &NIGHT } else { &DAY }
+}
+
+pub fn scale(ui: &Ui) -> impl Fn(f32, f32) -> f32 + use<> {
+    let compact = ui.ctx().content_rect().width() < 440.0;
+    move |small, large| if compact { small } else { large }
+}
 
 const SEMIBOLD: &str = "semibold";
 
 pub fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
+    let mut bold_mono = fonts.families[&FontFamily::Monospace].clone();
     let mut semibold = fonts.families[&FontFamily::Proportional].clone();
     for (name, file, family) in [
         ("ui", "segoeui.ttf", FontFamily::Proportional),
         ("ui-semibold", "seguisb.ttf", FontFamily::Name(SEMIBOLD.into())),
+        ("bold-mono", "consolab.ttf", FontFamily::Name("key".into())),
         ("mono", "consola.ttf", FontFamily::Monospace),
     ] {
         let Some(bytes) = system_font(file) else {
@@ -56,16 +89,22 @@ pub fn install_fonts(ctx: &Context) {
             .font_data
             .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
         match family {
+            FontFamily::Name(_) if name == "bold-mono" => bold_mono.insert(0, name.into()),
             FontFamily::Name(_) => semibold.insert(0, name.into()),
             family => fonts.families.entry(family).or_default().insert(0, name.into()),
         }
     }
     fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
+    fonts.families.insert(FontFamily::Name("key".into()), bold_mono);
     ctx.set_fonts(fonts);
 }
 
 pub fn install_style(ctx: &Context) {
     ctx.all_styles_mut(|style| {
+        let colors = if style.visuals.dark_mode { &NIGHT } else { &DAY };
+        style.visuals.text_cursor.stroke.color = colors.blue;
+        style.visuals.selection.bg_fill = colors.blue.gamma_multiply(0.35);
+        style.visuals.selection.stroke.color = colors.ink;
         style.spacing.scroll = ScrollStyle {
             floating_width: 3.0,
             bar_width: 5.0,
@@ -79,36 +118,18 @@ pub fn install_style(ctx: &Context) {
     });
 }
 
-#[derive(Clone, Copy)]
-pub enum Edge {
-    Hairline,
-    Selected,
-    None,
-}
-
-pub fn surface(painter: &Painter, rect: Rect, fill: Color32, edge: Edge) {
-    painter.add(SHADOW.as_shape(rect, RADIUS));
-    let stroke = match edge {
-        Edge::Hairline => Stroke::new(1.0_f32, HAIRLINE),
-        Edge::Selected => Stroke::new(1.0_f32, SELECTED),
-        Edge::None => Stroke::NONE,
+pub fn field(ui: &Ui, rect: Rect, focused: bool) -> Shape {
+    let colors = palette(ui);
+    let edge = if focused {
+        Stroke::new(1.5_f32, colors.blue)
+    } else {
+        Stroke::new(1.0_f32, colors.rule)
     };
-    painter.rect(rect, RADIUS, fill, stroke, StrokeKind::Inside);
+    Shape::Rect(RectShape::new(rect, 17.0, colors.plate, edge, StrokeKind::Inside))
 }
 
-pub fn field(rect: Rect, focused: bool) -> Shape {
-    let edge = if focused { FOCUS } else { LINE };
-    Shape::Rect(RectShape::new(
-        rect,
-        RADIUS,
-        FIELD,
-        Stroke::new(1.0_f32, edge),
-        StrokeKind::Inside,
-    ))
-}
-
-fn mix(a: Color32, b: Color32, a_share: f32) -> Color32 {
-    b.lerp_to_gamma(a, a_share)
+pub fn key(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("key".into()))
 }
 
 fn system_font(file: &str) -> Option<Vec<u8>> {
@@ -138,6 +159,9 @@ pub enum Icon {
     Back,
     Check,
     Down,
+    Next,
+    Hide,
+    More,
 }
 
 pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -155,10 +179,10 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
             line(&[(20.0, 20.0), (16.5, 16.5)], 2.0);
         }
         Icon::Plus => {
-            line(&[(12.0, 5.0), (12.0, 19.0)], 2.2);
-            line(&[(5.0, 12.0), (19.0, 12.0)], 2.2);
+            line(&[(12.0, 4.0), (12.0, 20.0)], 1.85);
+            line(&[(4.0, 12.0), (20.0, 12.0)], 1.85);
         }
-        Icon::Eye => {
+        Icon::Eye | Icon::Hide => {
             let curve = |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| {
                 painter.add(CubicBezierShape::from_points_stroke(
                     [p(a.0, a.1), p(b.0, b.1), p(c.0, c.1), p(d.0, d.1)],
@@ -171,7 +195,11 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
             curve((12.0, 5.0), (18.5, 5.0), (22.0, 12.0), (22.0, 12.0));
             curve((22.0, 12.0), (22.0, 12.0), (18.5, 19.0), (12.0, 19.0));
             curve((12.0, 19.0), (5.5, 19.0), (2.0, 12.0), (2.0, 12.0));
-            painter.circle_stroke(p(12.0, 12.0), 3.0 * scale, width(2.0));
+            if matches!(icon, Icon::Hide) {
+                line(&[(3.0, 3.0), (21.0, 21.0)], 2.0);
+            } else {
+                painter.circle_stroke(p(12.0, 12.0), 3.0 * scale, width(2.0));
+            }
         }
         Icon::Copy => {
             let back = Rect::from_min_max(p(9.0, 9.0), p(21.0, 21.0));
@@ -200,22 +228,99 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
                 painter.circle_filled(p(x, y), 1.3 * scale, color);
             }
         }
+        Icon::More => {
+            for x in [5.0, 12.0, 19.0] {
+                painter.circle_filled(p(x, 12.0), 1.65 * scale, color);
+            }
+        }
+        Icon::Next => line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)], 1.85),
         Icon::Back => line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)], 2.2),
         Icon::Check => line(&[(5.0, 12.5), (10.0, 17.0), (19.0, 7.0)], 2.4),
         Icon::Down => line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], 2.0),
     }
 }
 
-pub fn monogram(painter: &Painter, rect: Rect, name: &str) {
-    let ([br, bg, bb], [fr, fg, fb]) = hushvault::monogram::colours(name);
-    painter.rect_filled(rect, 8.0, mix(Color32::from_rgb(br, bg, bb), MONOGRAM_BASE, 0.36));
-    painter.text(
-        rect.center(),
-        eframe::egui::Align2::CENTER_CENTER,
-        hushvault::monogram::letter(name),
-        semibold(15.0),
-        mix(Color32::from_rgb(fr, fg, fb), TEXT, 0.65),
-    );
+pub fn mark(ui: &Ui, center: Pos2, size: f32, mark: Mark, bg: Color32) {
+    use std::f32::consts::TAU;
+    let painter = ui.painter();
+    let colors = palette(ui);
+    let color = [colors.blue, colors.rose, colors.mint, colors.lilac][mark.color];
+    let unit = size / 48.0;
+    let point = |x, y| center + vec2(x, y) * unit;
+    let polygon = |points: &[(f32, f32)]| {
+        painter.add(Shape::convex_polygon(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            color,
+            Stroke::NONE,
+        ));
+    };
+    match mark.shape {
+        0 => {
+            painter.circle_filled(center, 16.0 * unit, color);
+            let ring: Vec<_> = (0..48)
+                .map(|i| {
+                    let (s, c) = (TAU * i as f32 / 48.0).sin_cos();
+                    point(21.2 * c + 3.7 * s, -13.2 * c + 5.9 * s)
+                })
+                .collect();
+            painter.add(Shape::closed_line(ring.clone(), Stroke::new(unit * 5.0, bg)));
+            painter.add(Shape::closed_line(ring, Stroke::new(unit * 2.5, color)));
+            painter.circle_filled(point(15.0, -18.0), unit * 3.0, color);
+        }
+        1 => {
+            for i in 0..7 {
+                let (s, c) = (TAU * i as f32 / 7.0).sin_cos();
+                painter.line_segment([center, point(15.0 * s, -15.0 * c)], Stroke::new(unit * 13.0, color));
+                painter.circle_filled(point(15.0 * s, -15.0 * c), unit * 6.5, color);
+            }
+            painter.circle_filled(center, 4.3 * unit, bg);
+        }
+        2 => {
+            polygon(&[(-23.0, 15.0), (-4.0, -18.0), (3.0, -6.0), (-9.0, 15.0)]);
+            polygon(&[(-4.0, 15.0), (9.0, -8.0), (23.0, 15.0)]);
+        }
+        3 => {
+            for y in [9.0, -1.0, -11.0] {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        point(-20.0, y),
+                        point(0.0, y - 10.0),
+                        point(20.0, y),
+                        point(0.0, y + 10.0),
+                    ],
+                    color,
+                    Stroke::new(2.0 * unit, bg),
+                ));
+            }
+        }
+        4 => {
+            for y in [-12.0, 0.0, 12.0] {
+                let wave = (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.0;
+                        point(42.0 * t - 21.0, y - 4.0 * (TAU * t).sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(wave, Stroke::new(7.0 * unit, color)));
+            }
+        }
+        _ => {
+            for i in 0..4 {
+                let (s, c) = (TAU * i as f32 / 4.0).sin_cos();
+                let petal = (0..=16)
+                    .map(|j| {
+                        let (u, v) = (TAU * j as f32 / 64.0).sin_cos();
+                        point(
+                            (20.0 * v + 1.5) * c - (20.0 * u + 1.5) * s,
+                            (20.0 * v + 1.5) * s + (20.0 * u + 1.5) * c,
+                        )
+                    })
+                    .chain([point(1.5 * (c - s), 1.5 * (s + c))])
+                    .collect();
+                painter.add(Shape::convex_polygon(petal, color, Stroke::NONE));
+            }
+        }
+    }
 }
 
 pub fn at(rect: Rect, x: f32) -> Pos2 {
