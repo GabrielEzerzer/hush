@@ -38,17 +38,17 @@ jobs:
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --features gui --bins --target ${{ matrix.target }}
       - name: Package
         run: |
           name="hush-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/hush.exe" "$name/"
+            cp "target/${{ matrix.target }}/release/hush.exe" "target/${{ matrix.target }}/release/hush-gui.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null
           else
-            cp "target/${{ matrix.target }}/release/hush" "$name/"
+            cp "target/${{ matrix.target }}/release/hush" "target/${{ matrix.target }}/release/hush-gui" "$name/"
             tar czf "$name.tar.gz" "$name"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -72,6 +72,14 @@
     "test": "tests/cli.rs::piped_get_prints_the_value_with_no_trailing_newline"
   },
   {
+    "name": "Copy a secret to the clipboard",
+    "description": "Puts one value on the clipboard from a detached helper, which clears it after 30 s unless something else was copied since. Prints a confirmation line, never the value, and is allowed in an AI agent's shell.",
+    "command": "hush copy NAME",
+    "inputs": ["secret name", "project and environment"],
+    "outputs": ["the value on the clipboard for 30 s", "a confirmation line on stderr"],
+    "test": "tests/cli.rs::copy_in_an_agent_shell_shows_no_value_and_returns_at_once"
+  },
+  {
     "name": "List secret names",
     "description": "Lists the names in an environment, never the values.",
     "command": "hush list",

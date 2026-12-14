@@ -1,10 +1,14 @@
 id: hush-pure-modules-do-no-io
 language: Rust
 severity: error
-message: "src/crypto.rs, src/names.rs and src/style.rs are pure: no files, processes, environment, threads, network, terminal or prompts. Take the data as an argument and do the I/O in vault.rs, config.rs, run.rs or main.rs."
+message: "src/crypto.rs, src/names.rs, src/style.rs and the window's helpers src/search.rs, src/groups.rs, src/generate.rs and src/monogram.rs are pure: no files, processes, environment, threads, network, terminal or prompts. Take the data as an argument and do the I/O in vault.rs, config.rs, run.rs or main.rs."
 files:
   - src/crypto.rs
+  - src/generate.rs
+  - src/groups.rs
+  - src/monogram.rs
   - src/names.rs
+  - src/search.rs
   - src/style.rs
 rule:
   any:
@@ -54,10 +58,14 @@ rule:
 id: hush-leaf-modules-import-nothing-from-the-crate
 language: Rust
 severity: error
-message: "src/crypto.rs, src/names.rs, src/style.rs and src/config.rs are leaf modules and import nothing from the crate. Move the shared code down into one of them, or make the call from vault.rs or main.rs."
+message: "src/crypto.rs, src/names.rs, src/style.rs, src/config.rs, src/search.rs, src/groups.rs, src/generate.rs and src/monogram.rs are leaf modules and import nothing from the crate. Move the shared code down into one of them, or make the call from vault.rs or main.rs."
 files:
   - src/crypto.rs
+  - src/generate.rs
+  - src/groups.rs
+  - src/monogram.rs
   - src/names.rs
+  - src/search.rs
   - src/style.rs
   - src/config.rs
 rule:

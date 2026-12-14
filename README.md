@@ -16,11 +16,13 @@ The demo uses a throwaway vault and fake values. [`docs-assets/demo.tape`](docs-
 | macOS | Keychain | Built and tested in CI, but the Keychain code has not been tried on a real Mac |
 | Linux | Secret Service (GNOME Keyring, KWallet) | Tested in CI against GNOME Keyring. Headless machines, WSL and containers usually have no Secret Service; set `HUSH_KEY` there |
 
+The desktop window, `hush-gui`, has been tried interactively on Windows. CI builds and tests its code on all three platforms.
+
 The tests run on all three in CI. They use `HUSH_KEY`, so they never touch a keychain, except one Linux check that stores, reuses and recovers the key through a throwaway GNOME Keyring.
 
 ## Install
 
-**Prebuilt binaries.** Download the archive for your platform from the [Releases page](https://github.com/GabrielEzerzer/hush/releases), unpack it, and put `hush` (`hush.exe` on Windows) somewhere on your `PATH`. Each release has a `SHA256SUMS` file to check the download against.
+**Prebuilt binaries.** Download the archive for your platform from the [Releases page](https://github.com/GabrielEzerzer/hush/releases), unpack it, and put `hush` (`hush.exe` on Windows) somewhere on your `PATH`. To use the desktop window, keep `hush-gui` beside `hush` when you unpack an archive that includes both. Each release has a `SHA256SUMS` file to check the download against.
 
 **With Cargo.** hush is not on crates.io yet, so install it straight from this repo. The command it installs is `hush`.
 
@@ -85,6 +87,7 @@ Any program works the same way: `hush run -- python main.py`, `hush run -- cargo
 | `hush project delete <name>` | Delete a project and its secrets, after you type its name |
 | `hush set NAME` | Store a secret. The value comes from a hidden prompt or from stdin, never from the command line |
 | `hush get NAME` | Print one value. When the output is piped, as in `hush get KEY \| vercel env add KEY production`, it has no trailing newline; in a terminal it does |
+| `hush copy NAME` | Put one value on the clipboard without printing it. It is cleared after 30 s, unless something else was copied since. If the background helper is stopped before then, the value stays on the clipboard |
 | `hush list` | List secret names, never values |
 | `hush rm NAME` | Remove a secret |
 | `hush import FILE` | Copy every variable in a `.env` file into the vault |
@@ -97,9 +100,35 @@ Without a name, `hush init` uses the main checkout's folder name in lowercase, s
 
 To pipe a value in, for example from a script: `printf '%s' "$VALUE" | hush set NAME`. One trailing newline (or CRLF) is removed. An empty value is refused and the stored secret stays as it was.
 
+`hush copy` returns as soon as the value is on the clipboard; a small background copy of hush clears it 30 s later if the clipboard still holds that value, so anything you copy in the meantime is left alone. On Windows the value is marked to stay out of clipboard history, the cloud clipboard and clipboard monitors; on macOS it carries the `org.nspasteboard.ConcealedType` marker that clipboard managers honour. On Linux it carries the `x-kde-passwordManagerHint` marker that KDE's Klipper honours, and it needs an X11 display (on Wayland this requires XWayland); without a display it fails with an error. The clearing is done by that background helper: if it is stopped before the 30 s are up, for example by logging out or killing it, the value stays on the clipboard.
+
+`get`, `run` and `copy` record when each secret was last used, in `usage.hush` in the vault folder, encrypted like the secrets. It holds times, never values.
+
 Secret names that differ only in case, such as `db_url` and `DB_URL`, are refused in one environment, because Windows treats them as one variable.
 
 `hush import` refuses a file that holds a `$` outside single quotes, unless it is escaped as `\$` or sits in a comment. Dotenv parsers replace `$NAME` and `${NAME}` with variables from the environment, so such a file could copy `HUSH_KEY` or a shell token into a stored value. As a second safeguard, `hush import` empties its own environment before it parses the file, so a `$` the check misses has nothing to copy. The error names the line; single-quote the value or escape the `$`, then import again. Nothing is written until the whole file passes. Parse errors name the file and line but never show the line's content, since it may hold a value. A UTF-8 byte order mark at the start of the file, which some Windows editors add, is ignored.
+
+## Desktop window
+
+`hush-gui` is an optional small window for finding, showing, copying and adding secrets without a terminal. It uses the same vault and key as `hush`, including `HUSH_HOME` and `HUSH_KEY`. Build it with the `gui` feature, and keep `hush` in the same folder, because copying goes through it:
+
+```sh
+cargo install --path . --features gui    # installs hush and hush-gui
+```
+
+It keeps running in the background. Ctrl+Alt+H shows or hides it from anywhere, and Esc or clicking elsewhere hides it. Starting `hush-gui` again shows the running window instead of opening a second one; `hush-gui --hidden` starts it without showing it.
+
+Typing searches project and secret names: Tab accepts the grey completion, Enter opens the top result, and Up and Down move the selection. Before you type, projects are grouped by when one of their secrets was last used. In a project, the eye shows a value and the copy button runs `hush copy`, so the clipboard is cleared after 30 s in the same way. The + button adds a secret to a project's `dev` environment, creating the project if it does not exist; the dice fills in a random 16-character value made of letters, digits and symbols that are safe in shells and `.env` files.
+
+Each time the window hides, it drops the vault key and every value it decrypted, and reads the vault again when it is shown. It is meant for a person at the screen: it shows `prod` environments without `--allow-prod`, and the `CLAUDECODE` refusals don't apply to it.
+
+To start it at login:
+
+- **Windows.** Press Win+R, open `shell:startup`, and create a shortcut there to `hush-gui.exe` with `--hidden` after the path in the shortcut's target.
+- **macOS.** Add `hush-gui` under System Settings > General > Login Items, or start `hush-gui --hidden` from a LaunchAgent.
+- **Linux.** Create `~/.config/autostart/hush-gui.desktop` with `[Desktop Entry]`, `Type=Application`, `Name=hush` and `Exec=hush-gui --hidden`. The window and clipboard require X11 or XWayland. Native Wayland cannot hide and refocus this window. Under XWayland the hotkey may only work while an X11 window has focus.
+
+The window has only been run on Windows; on macOS and Linux it is untested.
 
 ## Environments
 
@@ -118,15 +147,21 @@ Each project has as many environments as you need. `dev` is the default. Give pr
 - Malware running as your user. It can ask the keychain for the key, as hush does.
 - The app itself. Once `hush run` starts a program, that program has the values in its environment and can print or log them, as it could with a `.env` file.
 - Anyone who reads the output of `hush get` or `hush export`.
+- Programs that read the clipboard while `hush copy` holds a value, and wherever the value is pasted in those 30 s. Clipboard history tools that ignore the markers above keep their own copy.
+- Copies the desktop window's UI library makes of text it draws and of what is typed into a field. They are freed without being zeroised ([#33](https://github.com/GabrielEzerzer/hush/issues/33)).
 - Rollback or deletion of a file. Each environment file is checked on its own, so restoring an older copy of an environment file, or deleting it, is not detected. An older copy decrypts and its old values are used.
 
 ## Rules for AI agents
 
-hush is built so a coding agent can work in a repo that uses secrets without ever seeing them. When an agent runs a command, its output goes into the model's context and is sent to the model provider. So agents may use `hush init`, `hush list`, `hush import`, `hush run`, and `hush set` with the value piped in from a file the user provided, but they must never see a value. Put these rules in your agent's instructions file (for example `CLAUDE.md` or `AGENTS.md`).
+hush is built so a coding agent can work in a repo that uses secrets without ever seeing them. When an agent runs a command, its output goes into the model's context and is sent to the model provider. So agents may use `hush init`, `hush list`, `hush import`, `hush run`, `hush copy`, and `hush set` with the value piped in from a file the user provided, but they must never see a value. Put these rules in your agent's instructions file (for example `CLAUDE.md` or `AGENTS.md`):
 
-hush enforces part of this itself. When `CLAUDECODE` is set to a non-empty value, as it is in every shell Claude Code starts, hush refuses `get`, `export`, `recovery-key` and `--allow-prod`. Other agents don't set `CLAUDECODE`; to get the same refusals with them, set `CLAUDECODE=1` in the environment the agent's shell starts with.
+- Use a secret through `hush run -- CMD`, which hands it to the program, never by printing it.
+- To fill a password field in a browser, click the field first, then run `hush copy NAME`, then paste as the very next action, so the 30 s don't run out and the paste can't pick up something the user copied since. Paste only into a field the page shows as masked (dots or asterisks); in a plain-text field the value would appear in the next page snapshot or screenshot.
+- Never read the clipboard, and never run a program through `hush run` that prints its environment.
 
-This guards against accidents, not against an agent working around it: it can't stop `hush run` from starting a program that prints its environment. These rules depend on the agent cooperating. An agent's shell runs as your user, and any process running as your user can read the vault key from the OS keychain and decrypt the vault itself.
+hush enforces part of this itself. When `CLAUDECODE` is set to a non-empty value, as it is in every shell Claude Code starts, hush refuses `get`, `export`, `recovery-key` and `--allow-prod`. `run` and `copy` stay allowed, since neither shows a value. Other agents don't set `CLAUDECODE`; to get the same refusals with them, set `CLAUDECODE=1` in the environment the agent's shell starts with.
+
+This guards against accidents, not against an agent working around it: it can't stop `hush run` from starting a program that prints its environment, or an agent from reading the clipboard after `hush copy`. These rules depend on the agent cooperating. An agent's shell runs as your user, and any process running as your user can read the vault key from the OS keychain and decrypt the vault itself. [SECURITY.md](SECURITY.md#threat-model-for-ai-agents) sets out what an agent can and can't see.
 
 ## A new machine
 
@@ -149,7 +184,9 @@ For hosted apps such as Vercel, the platform keeps its own copy of the productio
 
 ```sh
 cargo test                    # unit tests and end-to-end tests against the built binary
+cargo test --features gui     # also builds and tests hush-gui
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features gui -- -D warnings
 cargo fmt --check
 python setup/lint/ratchet --base origin/main  # no added code comments, and the module layering in setup/lint/rules/hush-layers.yml
 python -m unittest discover -s setup/lint/tests
