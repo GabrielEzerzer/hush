@@ -10,7 +10,8 @@ repository = "https://github.com/GabrielEzerzer/hush"
 readme = "README.md"
 keywords = ["secrets", "dotenv", "vault", "cli", "encryption"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
-include = ["/src/**/*", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src/**/*", "/setup/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+build = "setup/build.rs"
 
 [lib]
 path = "src/lib.rs"
@@ -26,10 +27,18 @@ required-features = ["gui"]
 
 [features]
 gui = [
+    "dep:accesskit_windows",
     "dep:eframe",
+    "dep:egui",
     "dep:global-hotkey",
-    "dep:raw-window-handle",
     "dep:winit",
+    "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_LibraryLoader",
+    "windows-sys/Win32_System_Memory",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_UI_HiDpi",
+    "windows-sys/Win32_UI_Input_KeyboardAndMouse",
     "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
 
@@ -42,8 +51,7 @@ chacha20poly1305 = "0.10"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "6"
 dotenvy = "0.15"
-eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
-global-hotkey = { version = "0.11", optional = true }
+egui = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "bytemuck"] }
 hex = "0.4"
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
@@ -53,6 +61,10 @@ tempfile = "3"
 toml = "0.9"
 which = "8"
 zeroize = "1"
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
+global-hotkey = { version = "0.11", optional = true }
 
 [target.'cfg(windows)'.dependencies.keyring]
 version = "3.6"
@@ -70,11 +82,18 @@ version = "3.6"
 features = ["sync-secret-service", "crypto-rust", "vendored"]
 
 [target.'cfg(windows)'.dependencies]
+accesskit_windows = { version = "0.29.2", optional = true }
 ctrlc = "3"
-raw-window-handle = { version = "0.6", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
 proptest = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

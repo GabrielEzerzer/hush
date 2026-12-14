@@ -1,26 +1,37 @@
 //! The hush-gui binary, a resident search window over the hush vault. Ctrl+Alt+H shows and hides it, a second
 //! launch shows the running copy, and `--hidden` starts it without showing the window. While hidden it holds no key
-//! and no value.
+//! and no value; on Windows the window is a separate process that exits when it hides.
 #![windows_subsystem = "windows"]
 
 mod app;
 mod instance;
 mod look;
 mod preferences;
+#[cfg(windows)]
+mod resident;
+#[cfg(windows)]
+mod software;
 mod window;
 
 use std::process::ExitCode;
 
-use eframe::egui;
+#[cfg(not(windows))]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg(not(windows))]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
+#[cfg(not(windows))]
 use crate::app::{App, Shared};
 use crate::instance::Claim;
 
 fn main() -> ExitCode {
-    let hidden = std::env::args_os().skip(1).any(|a| a == "--hidden");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let home = hushvault::vault::home().map_err(|e| format!("{e:#}"));
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--window") {
+        return software::win::run(home, resident::control(&args));
+    }
+    let hidden = args.iter().any(|a| a == "--hidden");
     let instance = match &home {
         Ok(home) => {
             window::let_the_running_window_take_focus();
@@ -33,6 +44,18 @@ fn main() -> ExitCode {
         _ => None,
     };
 
+    #[cfg(windows)]
+    return resident::run(instance, hidden);
+    #[cfg(not(windows))]
+    run_window(home, hidden, instance)
+}
+
+#[cfg(not(windows))]
+fn run_window(
+    home: Result<std::path::PathBuf, String>,
+    hidden: bool,
+    instance: Option<crate::instance::Instance>,
+) -> ExitCode {
     let preferences = preferences::Preferences::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -89,12 +112,14 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(not(windows))]
 struct Resident {
     app: App,
     _hotkey: Option<GlobalHotKeyManager>,
     _lock: Option<std::fs::File>,
 }
 
+#[cfg(not(windows))]
 impl eframe::App for Resident {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         self.app.clear_color(visuals)

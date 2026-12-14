@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::vault::Secrets;
 
-pub fn run(command: &[OsString], secrets: &Secrets) -> Result<i32> {
+pub fn run(command: &[OsString], secrets: Secrets) -> Result<i32> {
     let (prog, args) = command.split_first().context("no command given")?;
     let resolved = which::which(prog).with_context(|| format!("command not found: {}", prog.to_string_lossy()))?;
     let mut cmd = Command::new(&resolved);
@@ -20,14 +20,20 @@ pub fn run(command: &[OsString], secrets: &Secrets) -> Result<i32> {
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
+        drop(secrets);
         Err(err).with_context(|| format!("starting {}", resolved.display()))
     }
     #[cfg(not(unix))]
     {
         ctrlc::set_handler(|| {}).context("installing the Ctrl+C handler")?;
-        let status = cmd
-            .status()
+        let mut child = cmd
+            .spawn()
             .with_context(|| format!("starting {}", resolved.display()))?;
+        drop(cmd);
+        drop(secrets);
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting for {}", resolved.display()))?;
         Ok(status.code().unwrap_or(1))
     }
 }

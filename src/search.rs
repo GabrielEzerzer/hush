@@ -26,24 +26,36 @@ pub fn rank(name: &str, query: &str) -> Option<Rank> {
     if query.is_empty() {
         return None;
     }
-    let name = name.to_ascii_lowercase();
-    let query = query.to_ascii_lowercase();
-    if name.starts_with(&query) {
+    let nb = name.as_bytes();
+    let qb = query.as_bytes();
+    if qb.len() > nb.len() {
+        return None;
+    }
+    if nb[..qb.len()].eq_ignore_ascii_case(qb) {
         return Some(Rank::Prefix);
     }
-    let word_start = name
-        .match_indices(['_', '-', '.'])
-        .any(|(i, _)| name[i + 1..].starts_with(&query));
-    if word_start {
-        Some(Rank::WordPrefix)
-    } else if name.contains(&query) {
-        Some(Rank::Substring)
-    } else {
-        None
+    let mut substring = false;
+    for i in 1..=nb.len() - qb.len() {
+        if nb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
+            if matches!(nb[i - 1], b'_' | b'-' | b'.') {
+                return Some(Rank::WordPrefix);
+            }
+            substring = true;
+        }
     }
+    substring.then_some(Rank::Substring)
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes().iter().map(u8::to_ascii_lowercase);
+    let bb = b.as_bytes().iter().map(u8::to_ascii_lowercase);
+    ab.cmp(bb)
 }
 
 pub fn search(query: &str, projects: &[String], secrets: &[(String, String)]) -> Vec<Hit> {
+    if query.is_empty() {
+        return Vec::new();
+    }
     let mut ranked: Vec<(Rank, Hit)> = projects
         .iter()
         .filter_map(|p| Some((rank(p, query)?, Hit::Project(p.clone()))))
@@ -57,16 +69,16 @@ pub fn search(query: &str, projects: &[String], secrets: &[(String, String)]) ->
             ))
         }))
         .collect();
-    ranked.sort_by_cached_key(|(rank, hit)| {
-        let project = match hit {
-            Hit::Project(p) | Hit::Secret { project: p, .. } => p.clone(),
-        };
-        (
-            *rank,
-            matches!(hit, Hit::Secret { .. }),
-            hit.name().to_ascii_lowercase(),
-            project,
-        )
+    ranked.sort_by(|(ra, ha), (rb, hb)| {
+        fn proj(hit: &Hit) -> &str {
+            match hit {
+                Hit::Project(p) | Hit::Secret { project: p, .. } => p.as_str(),
+            }
+        }
+        ra.cmp(rb)
+            .then_with(|| matches!(ha, Hit::Secret { .. }).cmp(&matches!(hb, Hit::Secret { .. })))
+            .then_with(|| cmp_ascii_ci(ha.name(), hb.name()))
+            .then_with(|| proj(ha).cmp(proj(hb)))
     });
     ranked.into_iter().map(|(_, hit)| hit).collect()
 }

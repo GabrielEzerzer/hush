@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape};
-use eframe::egui::style::ScrollStyle;
-use eframe::egui::{
+use egui::epaint::{CubicBezierShape, PathShape, PathStroke, RectShape};
+use egui::style::ScrollStyle;
+use egui::{
     Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
     Ui, Vec2, pos2, vec2,
 };
@@ -82,17 +82,21 @@ pub fn install_fonts(ctx: &Context) {
         ("bold-mono", "consolab.ttf", FontFamily::Name("key".into())),
         ("mono", "consola.ttf", FontFamily::Monospace),
     ] {
-        let Some(bytes) = system_font(file) else {
+        let Some(data) = system_font(file) else {
             continue;
         };
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(name.into(), data);
         match family {
             FontFamily::Name(_) if name == "bold-mono" => bold_mono.insert(0, name.into()),
             FontFamily::Name(_) => semibold.insert(0, name.into()),
             family => fonts.families.entry(family).or_default().insert(0, name.into()),
         }
+    }
+    if semibold.is_empty() && fonts.font_data.contains_key("ui") {
+        semibold.push("ui".into());
+    }
+    if bold_mono.is_empty() && fonts.font_data.contains_key("mono") {
+        bold_mono.push("mono".into());
     }
     fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
     fonts.families.insert(FontFamily::Name("key".into()), bold_mono);
@@ -132,9 +136,88 @@ pub fn key(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("key".into()))
 }
 
-fn system_font(file: &str) -> Option<Vec<u8>> {
+#[cfg(windows)]
+fn system_font(file: &str) -> Option<Arc<FontData>> {
+    use std::collections::BTreeMap;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetDriveTypeW};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+
+    const DRIVE_FIXED: u32 = 3;
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<Arc<FontData>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(cached) = guard.get(file) {
+        return cached.clone();
+    }
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let path = std::path::Path::new(&windows).join("Fonts").join(file);
+    let on_local_disk = || {
+        let std::path::Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            return None;
+        };
+        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: root is a NUL-terminated UTF-16 drive root that outlives the call.
+        (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED).then_some(())
+    };
+    let mapped = (|| {
+        on_local_disk()?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .ok()?;
+        let len = usize::try_from(handle.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: handle is an open read-only file handle and len is its non-zero length.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                handle.as_raw_handle() as HANDLE,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return None;
+        }
+        // SAFETY: mapping is a valid read-only section covering len bytes; view stays mapped for process lifetime.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        // SAFETY: closing the section handle leaves the mapped view valid until process exit.
+        unsafe {
+            CloseHandle(mapping);
+        }
+        if view.Value.is_null() {
+            return None;
+        }
+        std::mem::forget(handle);
+        // SAFETY: the view holds len bytes until exit, and the leaked handle's share mode refuses every writer.
+        let bytes = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), len) };
+        Some(Arc::new(FontData::from_static(bytes)))
+    })()
+    .or_else(|| {
+        let bytes = std::fs::read(&path).ok().filter(|bytes| !bytes.is_empty())?;
+        Some(Arc::new(FontData::from_owned(bytes)))
+    });
+    guard.insert(file.to_owned(), mapped.clone());
+    mapped
+}
+
+#[cfg(not(windows))]
+fn system_font(file: &str) -> Option<Arc<FontData>> {
     let windows = std::env::var_os("WINDIR")?;
-    std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()
+    let bytes = std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()?;
+    Some(Arc::new(FontData::from_owned(bytes)))
 }
 
 pub fn ui(size: f32) -> FontId {
@@ -203,7 +286,7 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         }
         Icon::Copy => {
             let back = Rect::from_min_max(p(9.0, 9.0), p(21.0, 21.0));
-            painter.rect_stroke(back, 2.0 * scale, width(2.0), eframe::egui::StrokeKind::Middle);
+            painter.rect_stroke(back, 2.0 * scale, width(2.0), egui::StrokeKind::Middle);
             line(
                 &[
                     (5.0, 15.0),
@@ -223,7 +306,7 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         }
         Icon::Dice => {
             let body = Rect::from_min_max(p(3.0, 3.0), p(21.0, 21.0));
-            painter.rect_stroke(body, 4.0 * scale, width(2.0), eframe::egui::StrokeKind::Middle);
+            painter.rect_stroke(body, 4.0 * scale, width(2.0), egui::StrokeKind::Middle);
             for (x, y) in [(8.5, 8.5), (15.5, 15.5), (12.0, 12.0)] {
                 painter.circle_filled(p(x, y), 1.3 * scale, color);
             }

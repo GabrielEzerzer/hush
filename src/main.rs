@@ -261,16 +261,16 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let _ = vault.record_use(&project, &env, [name.as_str()]);
             drop(vault);
             let board = clip::put(&value)?;
-            eprintln!("{}", clip::READY);
+            let _ = writeln!(io::stderr(), "{}", clip::READY);
             clip::hold(board, &value);
         }
         Cmd::List => {
             let (vault, project, env) = open(&cli, home)?;
-            let secrets = vault.read(&project, &env)?.unwrap_or_default();
-            if secrets.is_empty() {
+            let names = vault.read_names(&project, &env)?.unwrap_or_default();
+            if names.is_empty() {
                 eprintln!("No secrets in {}.", paint(DIM, format!("{project}/{env}")));
             }
-            for name in secrets.keys() {
+            for name in &names {
                 println!("{}", paint(ACCENT, name));
             }
         }
@@ -323,7 +323,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 note_use(&vault, &project, &env, secrets.keys().map(String::as_str));
             }
             drop(vault);
-            let code = run::run(command, &secrets)?;
+            let code = run::run(command, secrets)?;
             std::process::exit(code);
         }
     }

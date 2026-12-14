@@ -9,9 +9,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
-use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{
+use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text_edit::TextEditState;
+use egui::{
     self, Align, Align2, Color32, Event, FocusDirection, Id, Key, Layout, Margin, Modifiers, Rect, Response, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextFormat, Ui, UiBuilder, Vec2, ViewportCommand,
     WidgetInfo, WidgetType, pos2, vec2,
@@ -61,12 +61,19 @@ impl Shared {
         self.window.show(&self.ctx);
     }
 
+    #[cfg(not(windows))]
     pub fn toggle(&self) {
+        if self.showing.load(Ordering::SeqCst) {
+            self.request_hide();
+        } else {
+            self.summon();
+        }
+    }
+
+    pub fn request_hide(&self) {
         if self.showing.load(Ordering::SeqCst) {
             self.hide.store(true, Ordering::SeqCst);
             self.ctx.request_repaint();
-        } else {
-            self.summon();
         }
     }
 }
@@ -79,6 +86,8 @@ struct Open {
     secrets: Vec<(String, String)>,
     secret_env: BTreeMap<(String, String), String>,
     usage: Usage,
+    recent: Vec<String>,
+    earlier: Vec<String>,
     marks: BTreeMap<String, Mark>,
 }
 
@@ -90,10 +99,10 @@ impl Open {
         let mut secret_env: BTreeMap<(String, String), String> = BTreeMap::new();
         for (project, project_envs) in vault::projects(home)? {
             for env in &project_envs {
-                let Ok(Some(found)) = vault.read(&project, env) else {
+                let Ok(Some(found)) = vault.read_names(&project, env) else {
                     continue;
                 };
-                for name in found.into_keys() {
+                for name in found {
                     secret_env
                         .entry((project.clone(), name))
                         .and_modify(|e| {
@@ -108,6 +117,7 @@ impl Open {
             envs.insert(project, project_envs);
         }
         let usage = vault.last_used().unwrap_or_default();
+        let (recent, earlier) = arrange_owned(&projects, &usage);
         Ok(Open {
             vault,
             home: home.to_path_buf(),
@@ -117,15 +127,17 @@ impl Open {
             secrets: secret_env.keys().cloned().collect(),
             secret_env,
             usage,
+            recent,
+            earlier,
         })
     }
 
+    fn refresh_groups(&mut self) {
+        (self.recent, self.earlier) = arrange_owned(&self.projects, &self.usage);
+    }
+
     fn names(&self, project: &str, env: &str) -> Result<Vec<String>> {
-        Ok(self
-            .vault
-            .read(project, env)?
-            .map(|s| s.into_keys().collect())
-            .unwrap_or_default())
+        Ok(self.vault.read_names(project, env)?.unwrap_or_default())
     }
 
     fn value(&mut self, project: &str, env: &str, name: &str) -> Result<Zeroizing<String>> {
@@ -136,9 +148,18 @@ impl Open {
         drop(secrets);
         if self.vault.record_use(project, env, [name]).is_ok() {
             self.usage = self.vault.last_used().unwrap_or_default();
+            self.refresh_groups();
         }
         Ok(value)
     }
+}
+
+fn arrange_owned(projects: &[String], usage: &Usage) -> (Vec<String>, Vec<String>) {
+    let (recent, earlier) = groups::arrange(projects, usage);
+    (
+        recent.into_iter().map(str::to_owned).collect(),
+        earlier.into_iter().map(str::to_owned).collect(),
+    )
 }
 
 struct ProjectView {
@@ -501,12 +522,8 @@ fn move_cursor_to_end(ctx: &egui::Context, id: &str, chars: usize) {
     state.store(ctx, id);
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.painted, true) {
             if self.preferences.size(ctx.input(|i| i.viewport().monitor_size)) != self.preferences.size(None) {
                 self.preferences.resize(ctx);
@@ -536,6 +553,7 @@ impl eframe::App for App {
                     .unwrap_or_default()
                     .as_secs();
                 open.usage.insert(vault::usage_key(&project, &env, &name), now);
+                open.refresh_groups();
             }
             if let View::Project(view) = &mut self.view
                 && let Err(e) = view.finish_copy(&project, &env, name, result)
@@ -565,7 +583,11 @@ impl eframe::App for App {
             if self.blanking > 0 {
                 ctx.request_repaint();
             } else if !self.shared.showing.load(Ordering::SeqCst) {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(if cfg!(windows) {
+                    ViewportCommand::Close
+                } else {
+                    ViewportCommand::Visible(false)
+                });
             }
             return;
         }
@@ -629,6 +651,17 @@ impl eframe::App for App {
         for action in actions {
             self.apply(ctx, action);
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
 }
 
@@ -1059,7 +1092,7 @@ fn home_view(
             .id_salt("projects")
             .auto_shrink(false)
             .show(ui, |ui| {
-                if let Some(project) = projects_view(ui, projects, &open.usage, &open.marks) {
+                if let Some(project) = projects_view(ui, projects, &open.recent, &open.earlier, &open.marks) {
                     actions.push(Action::OpenProject {
                         project,
                         env: None,
@@ -1160,10 +1193,15 @@ fn row_fill(ui: &Ui, rect: Rect, selected: bool, hover: f32) -> Color32 {
     bg
 }
 
-fn projects_view(ui: &mut Ui, projects: &[String], usage: &Usage, marks: &BTreeMap<String, Mark>) -> Option<String> {
+fn projects_view(
+    ui: &mut Ui,
+    projects: &[String],
+    recent: &[String],
+    earlier: &[String],
+    marks: &BTreeMap<String, Mark>,
+) -> Option<String> {
     let c = palette(ui);
     let s = scale(ui);
-    let (recent, earlier) = groups::arrange(projects, usage);
     if projects.is_empty() {
         empty(ui, "Use + to add your first secret");
         return None;
@@ -1175,7 +1213,7 @@ fn projects_view(ui: &mut Ui, projects: &[String], usage: &Usage, marks: &BTreeM
         let width = (ui.available_width() - 2.0 * gap) / 3.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for project in &recent {
+            for project in recent {
                 let (tile, response) = ui.allocate_exact_size(vec2(width, s(111.0, 133.0)), Sense::click());
                 let bg = c.plate.lerp_to_gamma(c.sub, hover(ui, &response));
                 let radius = s(20.0, 23.0);
@@ -1188,24 +1226,24 @@ fn projects_view(ui: &mut Ui, projects: &[String], usage: &Usage, marks: &BTreeM
                 );
                 focus_ring(ui, &response, radius);
                 let center = tile.center() - vec2(0.0, s(17.0, 19.0));
-                look::mark(ui, center, s(45.0, 52.0), marks[*project], bg);
+                look::mark(ui, center, s(45.0, 52.0), marks[project.as_str()], bg);
                 let text = Rect::from_center_size(tile.center() + vec2(0.0, s(28.5, 33.0)), vec2(width - 8.0, 32.0));
                 let clipped = label(ui, text, project, look::semibold(s(18.0, 20.0)), c.ink, true);
                 let response = named(response, project);
                 if response.clicked() {
-                    chosen = Some((*project).to_owned());
+                    chosen = Some(project.clone());
                 }
                 if clipped {
-                    response.on_hover_text(*project);
+                    response.on_hover_text(project.as_str());
                 }
             }
         });
     }
     if !earlier.is_empty() {
         heading(ui, if recent.is_empty() { "Projects" } else { "Earlier" }, false);
-        for (i, project) in earlier.into_iter().enumerate() {
-            if project_row(ui, marks[project], project, None, false, i > 0).clicked() {
-                chosen = Some(project.to_owned());
+        for (i, project) in earlier.iter().enumerate() {
+            if project_row(ui, marks[project.as_str()], project, None, false, i > 0).clicked() {
+                chosen = Some(project.clone());
             }
         }
     }

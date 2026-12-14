@@ -1775,6 +1775,7 @@ dependencies = [
 name = "hushvault"
 version = "0.1.0"
 dependencies = [
+ "accesskit_windows",
  "anstream",
  "anstyle",
  "anyhow",
@@ -1786,12 +1787,12 @@ dependencies = [
  "dirs",
  "dotenvy",
  "eframe",
+ "egui",
  "global-hotkey",
  "hex",
  "keyring",
  "predicates",
  "proptest",
- "raw-window-handle",
  "rpassword",
  "serde",
  "serde_json",
