@@ -1,5 +1,6 @@
 [package]
 name = "hushvault"
+default-run = "hush"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
@@ -11,18 +12,39 @@ keywords = ["secrets", "dotenv", "vault", "cli", "encryption"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
 include = ["/src/**/*", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "hush"
 path = "src/main.rs"
+
+[[bin]]
+name = "hush-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
+[features]
+gui = [
+    "dep:chrono",
+    "dep:eframe",
+    "dep:global-hotkey",
+    "dep:raw-window-handle",
+    "windows-sys/Win32_UI_WindowsAndMessaging",
+]
 
 [dependencies]
 anstream = "1"
 anstyle = "1"
 anyhow = "1"
+arboard = { version = "3.7", default-features = false }
 chacha20poly1305 = "0.10"
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "6"
 dotenvy = "0.15"
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+global-hotkey = { version = "0.11", optional = true }
 hex = "0.4"
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
@@ -47,6 +69,8 @@ features = ["sync-secret-service", "crypto-rust", "vendored"]
 
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
+raw-window-handle = { version = "0.6", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 assert_cmd = "2"

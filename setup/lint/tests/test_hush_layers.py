@@ -38,6 +38,9 @@ class Layers(unittest.TestCase):
             "src/vault.rs": "use std::fs;\nfn f() { let _ = std::env::var(\"X\"); }\n",
         })
         self.check(rule, {"src/names.rs": "fn f() { let _ = tempfile::tempdir(); }\n"}, {})
+        for name in ["src/search.rs", "src/groups.rs", "src/generate.rs", "src/monogram.rs"]:
+            self.check(rule, {name: "fn f() -> u32 { std::process::id() }\n"},
+                       {name: "use std::collections::BTreeMap;\n"})
         for name, text in [("src/names.rs", "use tempfile::*;\n"), ("src/style.rs", "use which as w;\n"),
                            ("src/crypto.rs", "extern crate dotenvy;\n"), ("src/crypto.rs", "use std::*;\n"),
                            ("src/names.rs", "use std as s;\n"), ("src/style.rs", "use std::{self as s};\n")]:
@@ -58,6 +61,9 @@ class Layers(unittest.TestCase):
         })
 
     def test_leaf_modules_import_nothing_from_the_crate(self):
+        for name in ["src/search.rs", "src/groups.rs", "src/generate.rs", "src/monogram.rs"]:
+            self.check("hush-leaf-modules-import-nothing-from-the-crate", {name: "use crate::crypto::random_byte;\n"},
+                       {name: "use zeroize::Zeroizing;\n"})
         self.check("hush-leaf-modules-import-nothing-from-the-crate", {
             "src/config.rs": "use crate::vault::Secrets;\n",
             "src/crypto.rs": "fn f() { crate::names::is_prod(\"x\"); }\n",

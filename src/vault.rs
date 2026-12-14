@@ -2,7 +2,7 @@
 //! The key lives in the OS keychain, or in `HUSH_KEY`; while `HUSH_KEY` is set the keychain is never touched.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,13 @@ use crate::crypto::{self, MasterKey};
 use crate::names::check_path_name;
 
 pub type Secrets = BTreeMap<String, Zeroizing<String>>;
+pub type Usage = BTreeMap<String, u64>;
 
 const FORMAT: u32 = 1;
+const USAGE_FILE: &str = "usage.hush";
+const USAGE_AAD: &str = "hush/v1/usage";
+const USAGE_LOCK_TRIES: u32 = 10;
+const USAGE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
@@ -73,6 +78,23 @@ pub fn to_json(secrets: &Secrets, pretty: bool) -> Result<Zeroizing<Vec<u8>>> {
         serde_json::to_writer(&mut out, &view)?;
     }
     Ok(out.into_inner())
+}
+
+pub fn dotenv_line(name: &str, value: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(name.len() + 2 * value.len() + 3));
+    out.push_str(name);
+    out.push_str("=\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn from_json(plain: &[u8]) -> Option<Secrets> {
@@ -189,7 +211,7 @@ fn key_from(var: Result<String, std::env::VarError>) -> Result<Option<MasterKey>
     }
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
+pub fn create_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     let made = {
         use std::os::unix::fs::DirBuilderExt;
@@ -515,6 +537,89 @@ impl Vault {
         drop(lock);
         Ok(out)
     }
+
+    pub fn last_used(&self) -> Result<Usage> {
+        let path = self.home.join(USAGE_FILE);
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Usage::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(crypto::open(&self.key, USAGE_AAD, &data)
+            .ok()
+            .and_then(|plain| serde_json::from_slice(&plain).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn record_use<'a>(&self, project: &str, env: &str, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.change_usage(|usage| {
+            for name in names {
+                usage.insert(usage_key(project, env, name), now);
+            }
+        })
+    }
+
+    pub fn forget_use<'a>(&self, project: &str, env: &str, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        self.change_usage(|usage| {
+            for name in names {
+                usage.remove(&usage_key(project, env, name));
+            }
+        })
+    }
+
+    fn change_usage(&self, change: impl FnOnce(&mut Usage)) -> Result<()> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.home.join("usage.lock"))
+            .context("opening the usage lock")?;
+        let mut tries = 0;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if tries < USAGE_LOCK_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(USAGE_LOCK_WAIT);
+                }
+                Err(TryLockError::WouldBlock) => bail!("another hush is updating the usage file"),
+                Err(TryLockError::Error(e)) => return Err(e).context("locking the usage file"),
+            }
+        }
+        let mut usage = self.last_used()?;
+        change(&mut usage);
+        self.drop_missing(&mut usage);
+        let sealed = crypto::seal(&self.key, USAGE_AAD, &serde_json::to_vec(&usage)?)?;
+        let mut tmp = NamedTempFile::new_in(&self.home).context("creating a temporary file in the vault")?;
+        tmp.write_all(&sealed)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.home.join(USAGE_FILE))
+            .map_err(|e| e.error)
+            .context("replacing the usage file")?;
+        drop(lock);
+        Ok(())
+    }
+
+    fn drop_missing(&self, usage: &mut Usage) {
+        let mut present: BTreeMap<(String, String), bool> = BTreeMap::new();
+        usage.retain(|key, _| {
+            let mut parts = key.splitn(3, '/');
+            let (Some(project), Some(env), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+                return false;
+            };
+            *present.entry((project.to_owned(), env.to_owned())).or_insert_with(|| {
+                check_path_name("environment", env).is_ok()
+                    && project_dir(&self.home, project).is_ok_and(|dir| dir.join(format!("{env}.hush")).is_file())
+            })
+        });
+    }
+}
+
+pub fn usage_key(project: &str, env: &str, name: &str) -> String {
+    format!("{project}/{env}/{name}")
 }
 
 #[cfg(test)]
@@ -567,6 +672,14 @@ pub(crate) mod freed_memory {
             self.0 = &self.0[n..];
             Ok(n)
         }
+    }
+
+    #[test]
+    fn a_dotenv_line_leaves_no_freed_copy_of_its_value() {
+        let value = secret(1, "\n\"$\\\n\"$\\");
+        drop(dotenv_line("NAME", &value));
+        drop(value);
+        assert_eq!(freed_with_marker(), 0);
     }
 
     #[test]
@@ -719,6 +832,52 @@ mod tests {
         assert_eq!(fs::read(dir.join("dev.hush")).unwrap(), before);
         delete_project(home.path(), "demo").unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn last_use_is_sealed_and_forgets_secrets_that_are_gone() {
+        let home = tempfile::tempdir().unwrap();
+        for project in ["web", "api"] {
+            fs::create_dir_all(home.path().join("projects").join(project)).unwrap();
+        }
+        let vault = Vault {
+            home: home.path().to_path_buf(),
+            key: crypto::new_key(),
+        };
+        for (project, name) in [("web", "STRIPE_KEY"), ("web", "DB_URL"), ("api", "TOKEN")] {
+            vault
+                .update(
+                    project,
+                    "dev",
+                    |s| Ok(s.insert(name.into(), Zeroizing::new("v".into()))),
+                )
+                .unwrap();
+        }
+        assert!(vault.last_used().unwrap().is_empty());
+        vault.record_use("web", "dev", ["STRIPE_KEY", "DB_URL"]).unwrap();
+        vault.record_use("api", "dev", ["TOKEN"]).unwrap();
+        let used = vault.last_used().unwrap();
+        assert_eq!(
+            used.keys().collect::<Vec<_>>(),
+            ["api/dev/TOKEN", "web/dev/DB_URL", "web/dev/STRIPE_KEY"]
+        );
+        assert!(used.values().all(|t| *t > 1_700_000_000));
+        let on_disk = fs::read(home.path().join(USAGE_FILE)).unwrap();
+        assert!(crypto::open(&vault.key, "hush/v1/web/dev", &on_disk).is_err());
+        assert!(!on_disk.windows(6).any(|w| w == b"DB_URL"));
+
+        vault.forget_use("web", "dev", ["DB_URL"]).unwrap();
+        delete_project(home.path(), "api").unwrap();
+        vault.record_use("web", "dev", ["STRIPE_KEY"]).unwrap();
+        assert_eq!(
+            vault.last_used().unwrap().keys().collect::<Vec<_>>(),
+            ["web/dev/STRIPE_KEY"]
+        );
+
+        fs::write(home.path().join(USAGE_FILE), "damaged").unwrap();
+        assert!(vault.last_used().unwrap().is_empty());
+        vault.record_use("web", "dev", ["STRIPE_KEY"]).unwrap();
+        assert_eq!(vault.last_used().unwrap().len(), 1);
     }
 
     #[test]
