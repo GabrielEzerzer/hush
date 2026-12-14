@@ -104,6 +104,17 @@ fn from_json(plain: &[u8]) -> Option<Secrets> {
         .collect()
 }
 
+fn names_from_json(plain: &[u8]) -> Option<Vec<String>> {
+    let raw: BTreeMap<String, &RawValue> = serde_json::from_slice(plain).ok()?;
+    for value in raw.values() {
+        let s = value.get();
+        if !(s.len() >= 2 && s.starts_with('"') && s.ends_with('"')) {
+            return None;
+        }
+    }
+    Some(raw.into_keys().collect())
+}
+
 fn json_string(raw: &str) -> Option<Zeroizing<String>> {
     let body = raw.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = Zeroizing::new(String::with_capacity(body.len()));
@@ -513,6 +524,19 @@ impl Vault {
             .with_context(|| format!("reading {}", file.display()))?;
         let secrets = from_json(&plain).with_context(|| format!("{} holds invalid data", file.display()))?;
         Ok(Some(secrets))
+    }
+
+    pub fn read_names(&self, project: &str, env: &str) -> Result<Option<Vec<String>>> {
+        let (_, file) = self.paths(project, env)?;
+        let data = match fs::read(&file) {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+        };
+        let plain = crypto::open(&self.key, &Self::aad(project, env), &data)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let names = names_from_json(&plain).with_context(|| format!("{} holds invalid data", file.display()))?;
+        Ok(Some(names))
     }
 
     pub fn update<T>(&self, project: &str, env: &str, change: impl FnOnce(&mut Secrets) -> Result<T>) -> Result<T> {

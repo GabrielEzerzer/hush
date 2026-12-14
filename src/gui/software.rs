@@ -160,18 +160,45 @@ impl Rasterizer {
     }
 
     pub fn paint(&self, primitives: &[ClippedPrimitive], ppp: f32, width: usize, height: usize, fb: &mut [u32]) {
-        fb.fill(0);
+        self.paint_region(primitives, ppp, width, height, [0, 0, width as i32, height as i32], fb);
+    }
+
+    pub fn paint_region(
+        &self,
+        primitives: &[ClippedPrimitive],
+        ppp: f32,
+        width: usize,
+        height: usize,
+        region: [i32; 4],
+        fb: &mut [u32],
+    ) {
         if width == 0 || height == 0 {
             return;
+        }
+        let rx0 = region[0].clamp(0, width as i32);
+        let ry0 = region[1].clamp(0, height as i32);
+        let rx1 = region[2].clamp(0, width as i32);
+        let ry1 = region[3].clamp(0, height as i32);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        if rx0 == 0 && ry0 == 0 && rx1 == width as i32 && ry1 == height as i32 {
+            fb.fill(0);
+        } else {
+            for y in ry0..ry1 {
+                let start = y as usize * width + rx0 as usize;
+                let end = y as usize * width + rx1 as usize;
+                fb[start..end].fill(0);
+            }
         }
         for ClippedPrimitive { clip_rect, primitive } in primitives {
             let Primitive::Mesh(mesh) = primitive else {
                 continue;
             };
-            let clip_min_x = (clip_rect.min.x * ppp).floor().max(0.0) as i32;
-            let clip_min_y = (clip_rect.min.y * ppp).floor().max(0.0) as i32;
-            let clip_max_x = (clip_rect.max.x * ppp).ceil().min(width as f32) as i32;
-            let clip_max_y = (clip_rect.max.y * ppp).ceil().min(height as f32) as i32;
+            let clip_min_x = ((clip_rect.min.x * ppp).floor() as i32).max(rx0);
+            let clip_min_y = ((clip_rect.min.y * ppp).floor() as i32).max(ry0);
+            let clip_max_x = ((clip_rect.max.x * ppp).ceil() as i32).min(rx1);
+            let clip_max_y = ((clip_rect.max.y * ppp).ceil() as i32).min(ry1);
             if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
                 continue;
             }
@@ -504,24 +531,23 @@ fn rasterize_triangle(v0: Vertex, mut v1: Vertex, mut v2: Vertex, tex: Option<&T
 
 #[cfg(windows)]
 pub mod win {
-    use std::hash::{Hash, Hasher};
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use egui::epaint::{ClippedPrimitive, Primitive};
-    use egui::{OutputCommand, ViewportCommand, ViewportId, ViewportInfo};
+    use egui::epaint::{ClippedPrimitive, Mesh, Primitive};
+    use egui::{OutputCommand, Rect, ViewportCommand, ViewportId, ViewportInfo};
     use egui_winit::accesskit_winit;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
         CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongW, SW_SHOW, SetForegroundWindow, SetWindowLongW, ShowWindow, ULW_ALPHA,
-        UpdateLayeredWindow, WS_EX_LAYERED,
+        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WS_EX_LAYERED,
     };
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -611,7 +637,7 @@ pub mod win {
             unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
         }
 
-        fn present(&self, hwnd: HWND) {
+        fn present(&self, hwnd: HWND, dirty: Option<[i32; 4]>) {
             let size = SIZE {
                 cx: self.width as i32,
                 cy: self.height as i32,
@@ -623,19 +649,27 @@ pub mod win {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            // SAFETY: hwnd is this process's layered window and dc holds our width x height BGRA DIB.
+            let dirty_rect = dirty.map(|[l, t, r, b]| RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            });
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: std::ptr::null_mut(),
+                pptDst: std::ptr::null(),
+                psize: &size,
+                hdcSrc: self.dc,
+                pptSrc: &src,
+                crKey: 0,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: dirty_rect.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            };
+            // SAFETY: hwnd is this process's layered window and info points to stack values valid for the call.
             unsafe {
-                UpdateLayeredWindow(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &size,
-                    self.dc,
-                    &src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                );
+                UpdateLayeredWindowIndirect(hwnd, &info);
             }
         }
     }
@@ -651,29 +685,94 @@ pub mod win {
         }
     }
 
-    fn primitives_hash(primitives: &[ClippedPrimitive], ppp: f32) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ppp.to_bits().hash(&mut hasher);
-        primitives.len().hash(&mut hasher);
-        for ClippedPrimitive { clip_rect, primitive } in primitives {
-            clip_rect.min.x.to_bits().hash(&mut hasher);
-            clip_rect.min.y.to_bits().hash(&mut hasher);
-            clip_rect.max.x.to_bits().hash(&mut hasher);
-            clip_rect.max.y.to_bits().hash(&mut hasher);
-            if let Primitive::Mesh(mesh) = primitive {
-                mesh.texture_id.hash(&mut hasher);
-                mesh.indices.hash(&mut hasher);
-                mesh.vertices.len().hash(&mut hasher);
-                for v in &mesh.vertices {
-                    v.pos.x.to_bits().hash(&mut hasher);
-                    v.pos.y.to_bits().hash(&mut hasher);
-                    v.uv.x.to_bits().hash(&mut hasher);
-                    v.uv.y.to_bits().hash(&mut hasher);
-                    v.color.hash(&mut hasher);
-                }
+    fn add_tri_bounds(bounds: &mut Rect, mesh: &Mesh, tri: [u32; 3], clip: Rect) {
+        for idx in tri {
+            if let Some(v) = mesh.vertices.get(idx as usize) {
+                bounds.extend_with(v.pos.clamp(clip.min, clip.max));
             }
         }
-        hasher.finish()
+    }
+
+    fn add_mesh_bounds(bounds: &mut Rect, mesh: &Mesh, clip: Rect) {
+        for &tri in mesh.indices.as_chunks::<3>().0 {
+            add_tri_bounds(bounds, mesh, tri, clip);
+        }
+    }
+
+    fn diff_meshes(bounds: &mut Rect, a: &Mesh, b: &Mesh, clip: Rect) {
+        let ta = a.indices.as_chunks::<3>().0;
+        let tb = b.indices.as_chunks::<3>().0;
+        let tri_eq = |i: usize, j: usize| {
+            let ea = ta[i];
+            let eb = tb[j];
+            a.vertices.get(ea[0] as usize) == b.vertices.get(eb[0] as usize)
+                && a.vertices.get(ea[1] as usize) == b.vertices.get(eb[1] as usize)
+                && a.vertices.get(ea[2] as usize) == b.vertices.get(eb[2] as usize)
+        };
+        let mut prefix = 0;
+        let min_len = ta.len().min(tb.len());
+        while prefix < min_len && tri_eq(prefix, prefix) {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < min_len - prefix && tri_eq(ta.len() - 1 - suffix, tb.len() - 1 - suffix) {
+            suffix += 1;
+        }
+        for &tri in &ta[prefix..ta.len() - suffix] {
+            add_tri_bounds(bounds, a, tri, clip);
+        }
+        for &tri in &tb[prefix..tb.len() - suffix] {
+            add_tri_bounds(bounds, b, tri, clip);
+        }
+    }
+
+    fn dirty_region(
+        prev: &[ClippedPrimitive],
+        curr: &[ClippedPrimitive],
+        ppp: f32,
+        width: i32,
+        height: i32,
+    ) -> Option<[i32; 4]> {
+        let mut bounds = Rect::NOTHING;
+        let common = prev.len().min(curr.len());
+        for i in 0..common {
+            let p = &prev[i];
+            let c = &curr[i];
+            match (&p.primitive, &c.primitive) {
+                (Primitive::Mesh(pm), Primitive::Mesh(cm))
+                    if p.clip_rect == c.clip_rect && pm.texture_id == cm.texture_id =>
+                {
+                    if pm != cm {
+                        diff_meshes(&mut bounds, pm, cm, p.clip_rect);
+                    }
+                }
+                (Primitive::Mesh(pm), Primitive::Mesh(cm)) => {
+                    add_mesh_bounds(&mut bounds, pm, p.clip_rect);
+                    add_mesh_bounds(&mut bounds, cm, c.clip_rect);
+                }
+                (Primitive::Mesh(pm), _) => add_mesh_bounds(&mut bounds, pm, p.clip_rect),
+                (_, Primitive::Mesh(cm)) => add_mesh_bounds(&mut bounds, cm, c.clip_rect),
+                _ => {}
+            }
+        }
+        for p in &prev[common..] {
+            if let Primitive::Mesh(pm) = &p.primitive {
+                add_mesh_bounds(&mut bounds, pm, p.clip_rect);
+            }
+        }
+        for c in &curr[common..] {
+            if let Primitive::Mesh(cm) = &c.primitive {
+                add_mesh_bounds(&mut bounds, cm, c.clip_rect);
+            }
+        }
+        if !bounds.is_positive() {
+            return None;
+        }
+        let x0 = ((bounds.min.x * ppp).floor() as i32 - 1).clamp(0, width);
+        let y0 = ((bounds.min.y * ppp).floor() as i32 - 1).clamp(0, height);
+        let x1 = ((bounds.max.x * ppp).ceil() as i32 + 1).clamp(0, width);
+        let y1 = ((bounds.max.y * ppp).ceil() as i32 + 1).clamp(0, height);
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
     }
 
     fn read_clipboard_text() -> Option<String> {
@@ -708,7 +807,9 @@ pub mod win {
         app: App,
         rasterizer: Rasterizer,
         surface: Option<Surface>,
-        last_frame_hash: Option<u64>,
+        prev_primitives: Vec<ClippedPrimitive>,
+        prev_ppp: f32,
+        last_paint: Instant,
         next_repaint: Option<Instant>,
         revealed_once: bool,
         _lock: Option<std::fs::File>,
@@ -717,15 +818,21 @@ pub mod win {
     impl ActiveWindow {
         fn schedule_repaint(&mut self, delay: Duration) {
             if delay.is_zero() {
-                self.next_repaint = None;
-                self.window.request_redraw();
+                let target = self.last_paint + Duration::from_millis(16);
+                if Instant::now() >= target {
+                    self.next_repaint = None;
+                    self.window.request_redraw();
+                } else {
+                    self.next_repaint = Some(self.next_repaint.map_or(target, |old| old.min(target)));
+                }
             } else if delay < Duration::from_secs(3600) {
-                let when = Instant::now() + delay + Duration::from_millis(2);
+                let when = Instant::now() + delay + Duration::from_millis(18);
                 self.next_repaint = Some(self.next_repaint.map_or(when, |old| old.min(when)));
             }
         }
 
         fn paint(&mut self, event_loop: &ActiveEventLoop) {
+            self.last_paint = Instant::now();
             self.next_repaint = None;
             egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
             let mut raw_input = self.egui_winit.take_egui_input(&self.window);
@@ -760,14 +867,16 @@ pub mod win {
                     .is_none_or(|s| s.width != size.width || s.height != size.height);
                 if needs_new {
                     self.surface = Surface::new(size.width, size.height);
-                    self.last_frame_hash = None;
+                    self.prev_primitives.clear();
                 }
                 if let Some(surface) = self.surface.as_mut() {
                     let primitives = self
                         .egui_ctx
                         .tessellate(full_output.shapes, full_output.pixels_per_point);
-                    let hash = primitives_hash(&primitives, full_output.pixels_per_point);
-                    if textures_changed || self.last_frame_hash != Some(hash) {
+                    let full_redraw = textures_changed
+                        || self.prev_primitives.is_empty()
+                        || self.prev_ppp != full_output.pixels_per_point;
+                    if full_redraw {
                         self.rasterizer.paint(
                             &primitives,
                             full_output.pixels_per_point,
@@ -775,9 +884,26 @@ pub mod win {
                             size.height as usize,
                             surface.pixels_mut(),
                         );
-                        surface.present(self.hwnd);
-                        self.last_frame_hash = Some(hash);
+                        surface.present(self.hwnd, None);
+                    } else if let Some(dirty) = dirty_region(
+                        &self.prev_primitives,
+                        &primitives,
+                        full_output.pixels_per_point,
+                        size.width as i32,
+                        size.height as i32,
+                    ) {
+                        self.rasterizer.paint_region(
+                            &primitives,
+                            full_output.pixels_per_point,
+                            size.width as usize,
+                            size.height as usize,
+                            dirty,
+                            surface.pixels_mut(),
+                        );
+                        surface.present(self.hwnd, Some(dirty));
                     }
+                    self.prev_primitives = primitives;
+                    self.prev_ppp = full_output.pixels_per_point;
                 }
             }
 
@@ -848,6 +974,7 @@ pub mod win {
                 .with_transparent(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
                 .with_skip_taskbar(true)
+                .with_drag_and_drop(false)
                 .with_visible(false);
             let Ok(window) = event_loop.create_window(attrs) else {
                 event_loop.exit();
@@ -916,7 +1043,9 @@ pub mod win {
                 app,
                 rasterizer: Rasterizer::default(),
                 surface: None,
-                last_frame_hash: None,
+                prev_primitives: Vec::new(),
+                prev_ppp: 0.0,
+                last_paint: Instant::now(),
                 next_repaint: None,
                 revealed_once: self.hidden,
                 _lock: lock,
