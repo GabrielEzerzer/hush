@@ -1011,10 +1011,11 @@ pub mod win {
         next_repaint: Option<Instant>,
         needs_paint: bool,
         revealed_once: bool,
-        accesskit: Option<accesskit_windows::Adapter>,
+        accesskit: accesskit_windows::Adapter,
+        show: Option<bool>,
+        focus: bool,
         ak_events: Vec<accesskit_windows::QueuedEvents>,
         ak_actions: Arc<Mutex<Vec<ActionRequest>>>,
-        alive: Arc<AtomicBool>,
         in_paint: Arc<AtomicBool>,
     }
 
@@ -1104,8 +1105,7 @@ pub mod win {
                 }
             }
             if let Some(update) = full_output.platform_output.accesskit_update
-                && let Some(ak) = self.accesskit.as_mut()
-                && let Some(events) = ak.update_if_active(|| update)
+                && let Some(events) = self.accesskit.update_if_active(|| update)
             {
                 self.ak_events.push(events);
             }
@@ -1166,19 +1166,8 @@ pub mod win {
                 for cmd in &viewport_output.commands {
                     match cmd {
                         ViewportCommand::Close => should_close = true,
-                        ViewportCommand::Visible(visible) => {
-                            // SAFETY: toggles visibility of this process's own window.
-                            unsafe {
-                                ShowWindow(self.hwnd, if *visible { SW_SHOW } else { SW_HIDE });
-                            }
-                        }
-                        ViewportCommand::Focus => {
-                            // SAFETY: focuses this process's own window.
-                            unsafe {
-                                SetForegroundWindow(self.hwnd);
-                                SetFocus(self.hwnd);
-                            }
-                        }
+                        ViewportCommand::Visible(visible) => self.show = Some(*visible),
+                        ViewportCommand::Focus => self.focus = true,
                         ViewportCommand::InnerSize(size) => {
                             self.resize_to(*size);
                         }
@@ -1206,12 +1195,8 @@ pub mod win {
 
             if !self.revealed_once {
                 self.revealed_once = true;
-                // SAFETY: reveals and focuses this process's own layered window after first paint.
-                unsafe {
-                    ShowWindow(self.hwnd, SW_SHOW);
-                    SetForegroundWindow(self.hwnd);
-                    SetFocus(self.hwnd);
-                }
+                self.show = Some(true);
+                self.focus = true;
             }
 
             if should_close {
@@ -1267,9 +1252,7 @@ pub mod win {
                 WM_SETFOCUS => {
                     self.focused = true;
                     self.events.push(Event::WindowFocused(true));
-                    if let Some(ak) = self.accesskit.as_mut()
-                        && let Some(ev) = ak.update_window_focus_state(true)
-                    {
+                    if let Some(ev) = self.accesskit.update_window_focus_state(true) {
                         self.ak_events.push(ev);
                     }
                     self.needs_paint = true;
@@ -1278,9 +1261,7 @@ pub mod win {
                 WM_KILLFOCUS => {
                     self.focused = false;
                     self.events.push(Event::WindowFocused(false));
-                    if let Some(ak) = self.accesskit.as_mut()
-                        && let Some(ev) = ak.update_window_focus_state(false)
-                    {
+                    if let Some(ev) = self.accesskit.update_window_focus_state(false) {
                         self.ak_events.push(ev);
                     }
                     self.needs_paint = true;
@@ -1470,17 +1451,9 @@ pub mod win {
             if objid != UIA_ROOT_OBJECT_ID && objid != OBJID_CLIENT {
                 return None;
             }
-            let adapter = self.accesskit.get_or_insert_with(|| {
-                let handler = PendingActions {
-                    hwnd: self.hwnd as isize,
-                    alive: self.alive.clone(),
-                    queue: self.ak_actions.clone(),
-                };
-                accesskit_windows::Adapter::new(accesskit_windows::HWND(self.hwnd), self.focused, handler)
-            });
             self.egui_ctx.enable_accesskit();
             self.needs_paint = true;
-            adapter.handle_wm_getobject(
+            self.accesskit.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam),
                 accesskit_windows::LPARAM(lparam),
                 &mut DeferredActivation,
@@ -1503,15 +1476,29 @@ pub mod win {
                 for (msg, wparam, lparam) in batch {
                     let mut window = self.window.borrow_mut();
                     window.handle_message(msg, wparam, lparam);
-                    raise_events(window);
+                    release(window);
                 }
             }
         }
     }
 
-    fn raise_events(mut window: RefMut<'_, ActiveWindow>) {
+    fn release(mut window: RefMut<'_, ActiveWindow>) {
         let events = std::mem::take(&mut window.ak_events);
+        let (hwnd, show, focus) = (window.hwnd, window.show.take(), std::mem::take(&mut window.focus));
         drop(window);
+        if let Some(visible) = show {
+            // SAFETY: shows or hides this process's own window.
+            unsafe {
+                ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            }
+        }
+        if focus {
+            // SAFETY: focuses this process's own window.
+            unsafe {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+        }
         for event in events {
             event.raise();
         }
@@ -1533,7 +1520,7 @@ pub mod win {
                 }
                 Ok(mut window) => {
                     let handled = window.handle_message(msg, wparam, lparam);
-                    raise_events(window);
+                    release(window);
                     if let Some(res) = handled {
                         return res;
                     }
@@ -1663,6 +1650,7 @@ pub mod win {
         };
         let app = App::new(shared.clone(), home, preferences);
 
+        let ak_actions = Arc::new(Mutex::new(Vec::new()));
         let window = ActiveWindow {
             hwnd,
             egui_ctx,
@@ -1684,10 +1672,19 @@ pub mod win {
             next_repaint: None,
             needs_paint: true,
             revealed_once: false,
-            accesskit: None,
+            accesskit: accesskit_windows::Adapter::new(
+                accesskit_windows::HWND(hwnd),
+                false,
+                PendingActions {
+                    hwnd: hwnd_raw,
+                    alive: alive.clone(),
+                    queue: ak_actions.clone(),
+                },
+            ),
+            show: None,
+            focus: false,
             ak_events: Vec::new(),
-            ak_actions: Arc::new(Mutex::new(Vec::new())),
-            alive: alive.clone(),
+            ak_actions,
             in_paint,
         };
         let slot = Slot {
@@ -1718,7 +1715,7 @@ pub mod win {
                 let mut window = slot.window.borrow_mut();
                 if window.needs_paint || window.next_repaint.is_some_and(|t| Instant::now() >= t) {
                     window.paint();
-                    raise_events(window);
+                    release(window);
                     continue;
                 }
                 window.next_repaint

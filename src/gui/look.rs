@@ -143,9 +143,10 @@ fn system_font(file: &str) -> Option<Arc<FontData>> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetDriveTypeW};
     use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
 
+    const DRIVE_FIXED: u32 = 3;
     static CACHE: OnceLock<Mutex<BTreeMap<String, Option<Arc<FontData>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut guard = cache.lock().ok()?;
@@ -154,7 +155,19 @@ fn system_font(file: &str) -> Option<Arc<FontData>> {
     }
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let path = std::path::Path::new(&windows).join("Fonts").join(file);
+    let on_local_disk = || {
+        let std::path::Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            return None;
+        };
+        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: root is a NUL-terminated UTF-16 drive root that outlives the call.
+        (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED).then_some(())
+    };
     let mapped = (|| {
+        on_local_disk()?;
         let handle = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -192,7 +205,10 @@ fn system_font(file: &str) -> Option<Arc<FontData>> {
         let bytes = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), len) };
         Some(Arc::new(FontData::from_static(bytes)))
     })()
-    .or_else(|| Some(Arc::new(FontData::from_owned(std::fs::read(&path).ok()?))));
+    .or_else(|| {
+        let bytes = std::fs::read(&path).ok().filter(|bytes| !bytes.is_empty())?;
+        Some(Arc::new(FontData::from_owned(bytes)))
+    });
     guard.insert(file.to_owned(), mapped.clone());
     mapped
 }
