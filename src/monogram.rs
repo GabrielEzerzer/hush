@@ -1,4 +1,4 @@
-//! Assign project symbols in name order so searches and recent activity never reshuffle them.
+//! Derive each project's symbol from its name so changes to other projects cannot reshuffle it.
 
 use std::collections::BTreeMap;
 
@@ -21,22 +21,10 @@ impl Mark {
 }
 
 pub fn assign(projects: &[String]) -> BTreeMap<String, Mark> {
-    let mut marks: BTreeMap<_, _> = projects
+    projects
         .iter()
         .map(|name| (name.clone(), Mark::for_name(name)))
-        .collect();
-    let mut shapes = [0; 6];
-    let mut colors = [0; 4];
-    for mark in marks.values_mut() {
-        for (index, counts) in [(&mut mark.shape, &mut shapes[..]), (&mut mark.color, &mut colors[..])] {
-            let least = counts.iter().copied().min().unwrap();
-            while counts[*index] > least {
-                *index = (*index + 1) % counts.len();
-            }
-            counts[*index] += 1;
-        }
-    }
-    marks
+        .collect()
 }
 
 #[cfg(test)]
@@ -44,12 +32,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symbols_are_distinct_and_independent_of_usage_order() {
-        let mut names = ["atlas", "bloom", "orbit", "pocket", "studio", "tide"].map(String::from);
+    fn existing_symbols_survive_reordering_and_adding_a_project() {
+        let mut names = ["atlas", "bloom", "orbit", "pocket", "studio"]
+            .map(String::from)
+            .to_vec();
         let marks = assign(&names);
         names.reverse();
         assert_eq!(marks, assign(&names));
-        let shapes: std::collections::BTreeSet<_> = marks.values().map(|m| m.shape).collect();
-        assert_eq!(shapes.len(), 6);
+        names.push("alpha".to_owned());
+        let expanded = assign(&names);
+        for (name, mark) in marks {
+            assert_eq!(expanded[&name], mark, "{name}");
+        }
     }
 }
