@@ -30,6 +30,8 @@ gui = [
     "dep:global-hotkey",
     "dep:raw-window-handle",
     "dep:winit",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_UI_Input_KeyboardAndMouse",
     "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
 
