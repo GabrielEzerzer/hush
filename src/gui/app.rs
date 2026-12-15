@@ -2389,7 +2389,7 @@ mod tests {
         look::install_fonts(&ctx);
         let shared = Shared::new(ctx.clone(), Window::from_hwnd(0), true);
         let mut app = App::new(shared, Err("no vault".into()), Preferences::default());
-        let mut run = |app: &mut App, events| {
+        let run = |app: &mut App, events| {
             let input = egui::RawInput {
                 events,
                 ..Default::default()
