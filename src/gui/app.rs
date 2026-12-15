@@ -281,8 +281,9 @@ impl View {
     fn depth(&self) -> u8 {
         match self {
             View::Home => 0,
-            View::Display | View::Add(_) | View::Project(_) => 1,
-            View::Delete(_) => 2,
+            View::Display | View::Add(_) => 1,
+            View::Project(_) => 2,
+            View::Delete(_) => 3,
         }
     }
 
@@ -807,6 +808,7 @@ impl App {
                     }
                 }
                 ui.set_opacity(1.0);
+                ui.set_clip_rect(inner);
                 if let Some((message, at)) = &self.notice
                     && at.elapsed() < NOTICE
                 {
@@ -2452,6 +2454,29 @@ mod tests {
             run(&mut app, vec![Event::WindowFocused(false), Event::WindowFocused(true)]);
             assert!(matches!(&app.view, View::Project(view) if view.deleting.is_none()));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_page_stops_moving_and_repainting_once_it_has_arrived() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let shared = Shared::new(ctx.clone(), Window::from_hwnd(0), true);
+        let mut app = App::new(shared, Err("no vault".into()), Preferences::default());
+        let at = |app: &mut App, time| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut entrance = (Vec2::ZERO, 0.0);
+            let _ = ctx.run(input, |ctx| entrance = app.entrance(ctx));
+            entrance
+        };
+        app.entering = Some((1.0, 1.0));
+        let (shift, opacity) = at(&mut app, 1.0);
+        assert!(shift.x > 0.0 && opacity > 0.0 && opacity < 1.0);
+        assert_eq!(at(&mut app, 1.2), (Vec2::ZERO, 1.0));
+        assert!(app.entering.is_none());
     }
 
     #[test]
