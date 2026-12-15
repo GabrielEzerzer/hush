@@ -134,11 +134,13 @@ impl Open {
         })
     }
 
-    fn counts(&self, project: &str) -> Vec<(String, Option<usize>)> {
-        let envs = self.envs.get(project).map(Vec::as_slice).unwrap_or_default();
-        envs.iter()
-            .map(|env| (env.clone(), self.names(project, env).ok().map(|names| names.len())))
-            .collect()
+    fn counts(&self, project: &str) -> Result<Vec<(String, Option<usize>)>> {
+        let (_, envs) = vault::projects(&self.home)?
+            .into_iter()
+            .find(|(name, _)| name == project)
+            .with_context(|| format!("no project '{project}' in the vault"))?;
+        let count = |env: &String| self.names(project, env).ok().map(|names| names.len());
+        Ok(envs.into_iter().map(|env| (env.clone(), count(&env))).collect())
     }
 
     fn refresh_groups(&mut self) {
@@ -526,19 +528,24 @@ impl App {
             }
             Action::OpenDelete => {
                 let Some(open) = &self.open else { return };
-                match std::mem::replace(&mut self.view, View::Home) {
-                    View::Project(mut view) => {
-                        view.revealed.clear();
-                        view.deleting = None;
-                        self.notice = None;
-                        self.view = View::Delete(DeleteView {
-                            counts: open.counts(&view.project),
-                            view,
-                            typed: String::new(),
-                            focus: true,
-                        });
+                let View::Project(view) = &self.view else { return };
+                let counts = match open.counts(&view.project) {
+                    Ok(counts) => counts,
+                    Err(e) => {
+                        self.notice = Some((format!("{e:#}"), Instant::now()));
+                        return;
                     }
-                    other => self.view = other,
+                };
+                self.notice = None;
+                if let View::Project(mut view) = std::mem::replace(&mut self.view, View::Home) {
+                    view.revealed.clear();
+                    view.deleting = None;
+                    self.view = View::Delete(DeleteView {
+                        view,
+                        counts,
+                        typed: String::new(),
+                        focus: true,
+                    });
                 }
             }
             Action::DeleteProject => {
@@ -549,8 +556,10 @@ impl App {
                     match deleted {
                         Ok(()) => self.apply(ctx, Action::Home),
                         Err(e) => {
-                            if let (View::Delete(delete), Some(open)) = (&mut self.view, &self.open) {
-                                delete.counts = open.counts(&delete.view.project);
+                            if let (View::Delete(delete), Some(open)) = (&mut self.view, &self.open)
+                                && let Ok(counts) = open.counts(&delete.view.project)
+                            {
+                                delete.counts = counts;
                             }
                             self.notice = Some((format!("{e:#}"), Instant::now()));
                         }
@@ -1684,7 +1693,8 @@ fn delete_view(ui: &mut Ui, delete: &mut DeleteView, actions: &mut Vec<Action>) 
     ui.add_space(8.0);
     let (field, _) = full_width(ui, field_height, Sense::hover());
     let backing = ui.painter().add(Shape::Noop);
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let submitted =
+        ui.memory(|m| m.has_focus(Id::new(DELETE_NAME))) && ui.input(|i| i.events.iter().any(is_fresh_enter));
     let output = text_field(
         ui,
         field.shrink2(vec2(15.0, 0.0)),
@@ -1699,16 +1709,20 @@ fn delete_view(ui: &mut Ui, delete: &mut DeleteView, actions: &mut Vec<Action>) 
     }
     ui.painter()
         .set(backing, look::field(ui, field, output.response.has_focus()));
-    let matches = delete.typed.trim() == project;
+    let matches = delete.typed == *project;
     ui.add_space((ui.available_height() - button_height).max(4.0));
     let (button, _) = full_width(ui, button_height, Sense::hover());
     let label = format!("Delete project {project}");
     let clicked = delete_button(ui, button, Id::new("delete-project"), "Delete project", &label, matches);
-    if matches && (clicked || (enter && output.response.lost_focus())) {
+    if matches && (clicked || submitted) {
         actions.push(Action::DeleteProject);
-    } else if enter && output.response.lost_focus() {
+    } else if output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         output.response.request_focus();
     }
+}
+
+fn is_fresh_enter(event: &Event) -> bool {
+    matches!(event, Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
 }
 
 fn project_matches(projects: &[String], typed: &str) -> Vec<String> {
@@ -2296,6 +2310,7 @@ mod tests {
             ("dem", false),
             ("Demo", false),
             ("demos", false),
+            (" demo ", false),
             ("demo", true),
         ] {
             delete.typed = typed.into();
@@ -2313,7 +2328,42 @@ mod tests {
                 allowed,
                 "Enter on {typed:?}"
             );
+            frame(&ctx, vec![released(Key::Enter)], |ui, a| {
+                delete_view(ui, &mut delete, a)
+            });
         }
+    }
+
+    #[test]
+    fn a_held_or_modified_enter_never_deletes_a_project() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut delete = DeleteView {
+            view: demo_view(),
+            counts: Vec::new(),
+            typed: String::new(),
+            focus: true,
+        };
+        let mut press = |events| frame(&ctx, events, |ui, a| delete_view(ui, &mut delete, a));
+        press(vec![]);
+        press(vec![Event::Text("dem".into()), key(Key::Enter)]);
+        press(vec![]);
+        press(vec![Event::Text("o".into())]);
+        assert!(press(vec![key(Key::Enter)]).is_empty(), "a repeated Enter deleted");
+        press(vec![released(Key::Enter)]);
+        let ctrl = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        assert!(press(vec![ctrl]).is_empty(), "Ctrl+Enter deleted");
+        press(vec![released(Key::Enter)]);
+        assert!(matches!(
+            press(vec![key(Key::Enter)]).as_slice(),
+            [Action::DeleteProject]
+        ));
     }
 
     #[test]
@@ -2475,6 +2525,16 @@ mod tests {
                 });
             });
             seen
+        }
+    }
+
+    fn released(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
         }
     }
 
