@@ -688,6 +688,9 @@ impl App {
         if self.shared.showing.load(Ordering::SeqCst) {
             let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             let focused = ctx.input(|i| i.viewport().focused);
+            if ctx.input(|i| i.events.contains(&Event::WindowFocused(false))) {
+                self.view.step_back();
+            }
             if focused == Some(true) {
                 self.had_focus = true;
             }
@@ -2376,6 +2379,39 @@ mod tests {
                 matches!(press(vec![key(Key::Enter)]).as_slice(), [Action::DeleteProject]),
                 "fresh Enter on {target}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn losing_focus_withdraws_a_deletion_even_when_it_returns_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let shared = Shared::new(ctx.clone(), Window::from_hwnd(0), true);
+        let mut app = App::new(shared, Err("no vault".into()), Preferences::default());
+        let mut run = |app: &mut App, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update_ui(ctx));
+        };
+        run(&mut app, vec![]);
+        for pending in [
+            View::Delete(DeleteView {
+                view: demo_view(),
+                counts: Vec::new(),
+                typed: "demo".into(),
+                focus: false,
+            }),
+            View::Project(ProjectView {
+                deleting: Some("TOKEN".into()),
+                ..demo_view()
+            }),
+        ] {
+            app.view = pending;
+            run(&mut app, vec![Event::WindowFocused(false), Event::WindowFocused(true)]);
+            assert!(matches!(&app.view, View::Project(view) if view.deleting.is_none()));
         }
     }
 
