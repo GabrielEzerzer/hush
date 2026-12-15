@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::look::{self, Icon, palette, scale};
 use crate::preferences::Preferences;
-use crate::window::Window;
+use crate::window::{self, Window};
 
 const TICK: Duration = Duration::from_millis(1500);
 const NOTICE: Duration = Duration::from_secs(4);
@@ -278,6 +278,14 @@ enum View {
 }
 
 impl View {
+    fn depth(&self) -> u8 {
+        match self {
+            View::Home => 0,
+            View::Display | View::Add(_) | View::Project(_) => 1,
+            View::Delete(_) => 2,
+        }
+    }
+
     fn step_back(&mut self) -> bool {
         match std::mem::replace(self, View::Home) {
             View::Delete(delete) => *self = View::Project(delete.view),
@@ -322,6 +330,8 @@ pub struct App {
     open: Option<Open>,
     problem: Option<String>,
     view: View,
+    drawn_depth: u8,
+    entering: Option<(f64, f32)>,
     query: String,
     selected: usize,
     focus_search: bool,
@@ -342,6 +352,8 @@ impl App {
             open: None,
             problem: None,
             view: View::Home,
+            drawn_depth: 0,
+            entering: None,
             query: String::new(),
             selected: 0,
             focus_search: true,
@@ -356,6 +368,7 @@ impl App {
 
     fn on_show(&mut self) {
         self.view = View::Home;
+        (self.drawn_depth, self.entering) = (0, None);
         self.query.clear();
         self.selected = 0;
         self.focus_search = true;
@@ -647,6 +660,28 @@ fn move_cursor_to_end(ctx: &egui::Context, id: &str, chars: usize) {
 }
 
 impl App {
+    fn entrance(&mut self, ctx: &egui::Context) -> (Vec2, f32) {
+        let (now, ppp) = ctx.input(|i| (i.time, i.pixels_per_point));
+        let depth = self.view.depth();
+        if depth != self.drawn_depth {
+            let side = if depth > self.drawn_depth { 1.0 } else { -1.0 };
+            self.entering = window::animations_enabled().then_some((now, side));
+            self.drawn_depth = depth;
+        }
+        let Some((start, side)) = self.entering else {
+            return (Vec2::ZERO, 1.0);
+        };
+        let left = 1.0 - (now - start + look::ENTER_FIRST_FRAME) as f32 / look::ENTER_SECONDS;
+        if left <= 0.0 {
+            self.entering = None;
+            return (Vec2::ZERO, 1.0);
+        }
+        ctx.request_repaint();
+        let left = left.powi(3);
+        let shift = (side * look::ENTER_SLIDE * left * ppp).round() / ppp;
+        (vec2(shift, 0.0), 1.0 - left)
+    }
+
     pub fn update_ui(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.painted, true) {
             if self.preferences.size(ctx.input(|i| i.viewport().monitor_size)) != self.preferences.size(None) {
@@ -722,6 +757,7 @@ impl App {
             return;
         }
 
+        let (shift, opacity) = self.entrance(ctx);
         let mut actions = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let full = ui.max_rect();
@@ -734,9 +770,11 @@ impl App {
                 StrokeKind::Inside,
             );
             let inner = full.shrink(s(18.0, 22.0));
-            ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                ui.set_clip_rect(inner);
+            let page = inner.translate(shift);
+            ui.scope_builder(UiBuilder::new().max_rect(page), |ui| {
+                ui.set_clip_rect(page);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.set_opacity(opacity);
                 match &mut self.view {
                     View::Display => {
                         let old = self.preferences;
@@ -768,6 +806,7 @@ impl App {
                         }
                     }
                 }
+                ui.set_opacity(1.0);
                 if let Some((message, at)) = &self.notice
                     && at.elapsed() < NOTICE
                 {

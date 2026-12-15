@@ -12,6 +12,9 @@ use egui::{
 use hushvault::monogram::Mark;
 
 pub const HOVER_SECONDS: f32 = 0.08;
+pub const ENTER_SECONDS: f32 = 0.12;
+pub const ENTER_FIRST_FRAME: f64 = 1.0 / 60.0;
+pub const ENTER_SLIDE: f32 = 12.0;
 
 pub struct Palette {
     pub bg: Color32,

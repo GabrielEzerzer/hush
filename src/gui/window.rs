@@ -47,3 +47,18 @@ pub fn let_the_running_window_take_focus() {
         }
     }
 }
+
+pub fn animations_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: windows_sys::core::BOOL = 1;
+        // SAFETY: this query writes one BOOL into `on`, which outlives the call.
+        unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+        }
+        on != 0
+    }
+    #[cfg(not(windows))]
+    true
+}
