@@ -199,11 +199,16 @@ impl ProjectView {
         self.deleting.as_deref() == Some(name)
     }
 
-    fn forget(&mut self, name: &str) {
+    fn delete(&mut self, name: &str, remove: impl FnOnce(&str, &str) -> Result<()>) -> Result<bool> {
+        if !self.awaits(name) {
+            return Ok(false);
+        }
+        remove(&self.project, &self.env)?;
         self.names.retain(|n| n != name);
         self.revealed.remove(name);
         self.copied.remove(name);
         self.deleting = None;
+        Ok(true)
     }
 
     fn finish_copy(
@@ -503,16 +508,18 @@ impl App {
             }
             Action::DeleteSecret(name) => {
                 let Some(open) = &self.open else { return };
-                if let View::Project(view) = &mut self.view
-                    && view.awaits(&name)
-                {
-                    match open.vault.remove(&view.project, &view.env, &name) {
-                        Ok(()) => {
+                if let View::Project(view) = &mut self.view {
+                    let deleted = view.delete(&name, |project, env| {
+                        open.vault.remove(project, env, &name)?;
+                        let _ = open.vault.forget_use(project, env, [name.as_str()]);
+                        Ok(())
+                    });
+                    match deleted {
+                        Ok(true) => {
                             self.notice = None;
-                            let _ = open.vault.forget_use(&view.project, &view.env, [name.as_str()]);
-                            view.forget(&name);
                             self.load();
                         }
+                        Ok(false) => {}
                         Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
                     }
                 }
@@ -2208,7 +2215,15 @@ mod tests {
         let confirmed = click(&ctx, confirm, |ui, a| project_view(ui, &mut view, a));
         assert!(matches!(confirmed.as_slice(), [Action::DeleteSecret(name)] if name == "SECOND"));
 
-        view.forget("SECOND");
+        assert!(view.delete("SECOND", |_, _| bail!("busy")).is_err());
+        assert_eq!(view.names, ["FIRST", "SECOND"]);
+        let mut removed = Vec::new();
+        let deleted = view.delete("SECOND", |project, env| {
+            removed.push((project.to_owned(), env.to_owned()));
+            Ok(())
+        });
+        assert!(deleted.unwrap());
+        assert_eq!(removed, [("demo".to_owned(), "dev".to_owned())]);
         assert_eq!(view.names, ["FIRST"]);
         assert!(view.deleting.is_none());
     }
@@ -2253,10 +2268,11 @@ mod tests {
                     _ => panic!("{other}: unexpected action"),
                 }
             }
-            assert!(
-                matches!(&view, View::Project(view) if !view.awaits(name)),
-                "{other} left {name} confirmed"
-            );
+            let View::Project(view) = &mut view else {
+                panic!("{other}: left the project");
+            };
+            let deleted = view.delete(name, |_, env| panic!("{other}: deleted {name} from {env}"));
+            assert!(!deleted.unwrap());
         }
     }
 
