@@ -134,6 +134,13 @@ impl Open {
         })
     }
 
+    fn counts(&self, project: &str) -> Vec<(String, Option<usize>)> {
+        let envs = self.envs.get(project).map(Vec::as_slice).unwrap_or_default();
+        envs.iter()
+            .map(|env| (env.clone(), self.names(project, env).ok().map(|names| names.len())))
+            .collect()
+    }
+
     fn refresh_groups(&mut self) {
         (self.recent, self.earlier) = arrange_owned(&self.projects, &self.usage);
     }
@@ -186,6 +193,10 @@ impl ProjectView {
         self.copied.clear();
         self.highlight = None;
         self.deleting = None;
+    }
+
+    fn awaits(&self, name: &str) -> bool {
+        self.deleting.as_deref() == Some(name)
     }
 
     fn forget(&mut self, name: &str) {
@@ -492,7 +503,9 @@ impl App {
             }
             Action::DeleteSecret(name) => {
                 let Some(open) = &self.open else { return };
-                if let View::Project(view) = &mut self.view {
+                if let View::Project(view) = &mut self.view
+                    && view.awaits(&name)
+                {
                     match open.vault.remove(&view.project, &view.env, &name) {
                         Ok(()) => {
                             self.notice = None;
@@ -510,15 +523,10 @@ impl App {
                     View::Project(mut view) => {
                         view.revealed.clear();
                         view.deleting = None;
-                        let envs = open.envs.get(&view.project).map(Vec::as_slice).unwrap_or_default();
-                        let counts = envs
-                            .iter()
-                            .map(|env| (env.clone(), open.names(&view.project, env).ok().map(|n| n.len())))
-                            .collect();
                         self.notice = None;
                         self.view = View::Delete(DeleteView {
+                            counts: open.counts(&view.project),
                             view,
-                            counts,
                             typed: String::new(),
                             focus: true,
                         });
@@ -533,7 +541,12 @@ impl App {
                     self.load();
                     match deleted {
                         Ok(()) => self.apply(ctx, Action::Home),
-                        Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
+                        Err(e) => {
+                            if let (View::Delete(delete), Some(open)) = (&mut self.view, &self.open) {
+                                delete.counts = open.counts(&delete.view.project);
+                            }
+                            self.notice = Some((format!("{e:#}"), Instant::now()));
+                        }
                     }
                 }
             }
@@ -1525,7 +1538,7 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 let mut job = LayoutJob::simple(name.clone(), look::key(s(16.0, 18.0)), c.ink, text_width);
                 job.wrap.break_anywhere = true;
                 let key = ui.painter().layout_job(job);
-                let question = (view.deleting.as_ref() == Some(name)).then(|| {
+                let question = view.awaits(name).then(|| {
                     let text = format!("Delete from {}? No undo.", view.env);
                     ui.painter().layout(text, look::ui(14.0), c.rose, text_width)
                 });
@@ -2198,6 +2211,53 @@ mod tests {
         view.forget("SECOND");
         assert_eq!(view.names, ["FIRST"]);
         assert!(view.deleting.is_none());
+    }
+
+    #[test]
+    fn cancelling_or_moving_on_in_the_same_frame_as_enter_withdraws_the_confirmation() {
+        for other in ["cancel", "environment", "another bin"] {
+            let ctx = egui::Context::default();
+            look::install_fonts(&ctx);
+            let mut view = demo_view();
+            view.names.push("OTHER".into());
+            view.envs.push("prod".into());
+            view.deleting = Some("TOKEN".into());
+            let confirm = Id::new(("delete", "TOKEN"));
+            let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+                ui.memory_mut(|m| m.request_focus(confirm));
+                project_view(ui, &mut view, actions);
+            };
+            frame(&ctx, vec![], &mut draw);
+            let pos = match other {
+                "cancel" => center(&ctx, Id::new(("bin", "TOKEN"))).unwrap(),
+                "environment" => pos2(300.0, 90.0),
+                _ => center(&ctx, Id::new(("bin", "OTHER"))).unwrap(),
+            };
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, vec![Event::PointerMoved(pos)], &mut draw);
+            frame(&ctx, vec![button(true)], &mut draw);
+            let actions = frame(&ctx, vec![button(false), key(Key::Enter)], &mut draw);
+            let Some((Action::DeleteSecret(name), earlier)) = actions.split_last() else {
+                panic!("{other}: Enter did not reach the focused button");
+            };
+            let mut view = View::Project(view);
+            for action in earlier {
+                match (action, &mut view) {
+                    (Action::Back, view) => assert!(view.step_back()),
+                    (Action::Env(env), View::Project(view)) => view.switch_env(env.clone(), vec!["TOKEN".into()]),
+                    _ => panic!("{other}: unexpected action"),
+                }
+            }
+            assert!(
+                matches!(&view, View::Project(view) if !view.awaits(name)),
+                "{other} left {name} confirmed"
+            );
+        }
     }
 
     #[test]
