@@ -34,6 +34,7 @@ const SEARCH: &str = "search";
 const ADD_PROJECT: &str = "add-project";
 const ADD_NAME: &str = "add-name";
 const ADD_VALUE: &str = "add-value";
+const LIST_GAP: f32 = 14.0;
 
 pub struct Shared {
     ctx: egui::Context,
@@ -792,7 +793,7 @@ fn label(ui: &Ui, rect: Rect, text: &str, font: egui::FontId, color: Color32, ce
 
 fn heading(ui: &mut Ui, text: &str, form: bool) {
     let s = scale(ui);
-    ui.add_space(if form { s(17.0, 22.0) } else { s(21.0, 24.0) });
+    ui.add_space(if form { s(17.0, 22.0) } else { s(7.0, 10.0) });
     let (rect, _) = full_width(ui, s(18.0, 19.0), Sense::hover());
     ui.painter().text(
         look::at(rect, if form { 0.0 } else { 3.0 }),
@@ -1087,6 +1088,7 @@ fn home_view(
     if enter && let Some(hit) = hits.get(*selected) {
         actions.push(open_hit(hit));
     }
+    ui.add_space(LIST_GAP);
     if query.is_empty() {
         ScrollArea::vertical()
             .id_salt("projects")
@@ -1102,7 +1104,6 @@ fn home_view(
             });
         return;
     }
-    ui.add_space(14.0);
     if hits.is_empty() {
         empty(ui, "No matches");
         return;
@@ -1240,6 +1241,9 @@ fn projects_view(
         });
     }
     if !earlier.is_empty() {
+        if !recent.is_empty() {
+            ui.add_space(LIST_GAP);
+        }
         heading(ui, if recent.is_empty() { "Projects" } else { "Earlier" }, false);
         for (i, project) in earlier.iter().enumerate() {
             if project_row(ui, marks[project.as_str()], project, None, false, i > 0).clicked() {
