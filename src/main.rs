@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use hushvault::names::{check_case_clash, check_path_name, check_secret_name, check_secret_value, is_prod};
 use hushvault::vault::{SecretBuf, Secrets, Vault, dotenv_line};
-use hushvault::{clip, crypto, vault};
+use hushvault::{clip, crypto, generate, vault};
 
 use crate::style::{ACCENT, BRAND, DIM, ERR, HEADER, OK, paint};
 
@@ -77,7 +77,14 @@ enum Cmd {
     #[command(subcommand, about = "List, create or delete projects")]
     Project(ProjectCmd),
     #[command(about = "Store a secret, reading the value from a hidden prompt or from stdin")]
-    Set { name: String },
+    Set {
+        name: String,
+        #[arg(
+            long,
+            help = "Store a random 16-character value without showing it; never replaces a secret"
+        )]
+        generate: bool,
+    },
     #[command(about = "Print a secret's value")]
     Get { name: String },
     #[command(about = "Copy a secret's value to the clipboard for 30 s, without printing it")]
@@ -198,12 +205,23 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             vault::delete_project(&home, name)?;
             eprintln!("{} {}.", paint(OK, "Deleted project"), paint(ACCENT, name));
         }
-        Cmd::Set { ref name } => {
+        Cmd::Set {
+            ref name,
+            generate: random,
+        } => {
             let (vault, project, env) = open(&cli, home)?;
             check_secret_name(name)?;
-            let value = read_value(name)?;
+            let value = if random {
+                generate::generate(crypto::random_byte)
+            } else {
+                read_value(name)?
+            };
             check_secret_value(name, &value)?;
             let replaced = vault.update(&project, &env, |s| {
+                ensure!(
+                    !random || !s.contains_key(name),
+                    "{name} is already in {project}/{env}; remove it with `hush rm` before generating a new value"
+                );
                 check_case_clash(s.keys().map(String::as_str), name, &format!("{project}/{env}"))?;
                 Ok(s.insert(name.clone(), value).is_some())
             })?;

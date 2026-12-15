@@ -64,6 +64,14 @@
     "test": "tests/cli.rs::set_get_list_rm"
   },
   {
+    "name": "Generate a secret",
+    "description": "Stores a random 16-character value without showing it, and never replaces an existing secret.",
+    "command": "hush set NAME --generate",
+    "inputs": ["secret name"],
+    "outputs": ["encrypted environment file in the vault"],
+    "test": "tests/cli.rs::a_generated_value_is_stored_unseen_and_never_replaces_a_secret"
+  },
+  {
     "name": "Print a secret",
     "description": "Prints one value, with no trailing newline when piped.",
     "command": "hush get NAME",
