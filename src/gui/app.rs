@@ -905,11 +905,20 @@ fn delete_button(ui: &Ui, rect: Rect, id: Id, text: &str, name: &str, enabled: b
     label(ui, face, text, look::semibold(scale(ui)(17.0, 18.0)), fg, true);
     focus_ring(ui, &response, 14.0);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
-    let clicked = response.clicked();
+    let clicked = response.clicked() && !held_or_modified_press(ui);
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     clicked
+}
+
+fn held_or_modified_press(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event, Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat, modifiers, .. }
+                if *repeat || !modifiers.is_none())
+        })
+    })
 }
 
 fn bin(ui: &Ui, rect: Rect, name: &str, row_hovered: bool) -> bool {
@@ -1693,8 +1702,8 @@ fn delete_view(ui: &mut Ui, delete: &mut DeleteView, actions: &mut Vec<Action>) 
     ui.add_space(8.0);
     let (field, _) = full_width(ui, field_height, Sense::hover());
     let backing = ui.painter().add(Shape::Noop);
-    let submitted =
-        ui.memory(|m| m.has_focus(Id::new(DELETE_NAME))) && ui.input(|i| i.events.iter().any(is_fresh_enter));
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let submitted = enter && ui.memory(|m| m.has_focus(Id::new(DELETE_NAME))) && !held_or_modified_press(ui);
     let output = text_field(
         ui,
         field.shrink2(vec2(15.0, 0.0)),
@@ -1716,13 +1725,9 @@ fn delete_view(ui: &mut Ui, delete: &mut DeleteView, actions: &mut Vec<Action>) 
     let clicked = delete_button(ui, button, Id::new("delete-project"), "Delete project", &label, matches);
     if matches && (clicked || submitted) {
         actions.push(Action::DeleteProject);
-    } else if output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+    } else if enter && output.response.lost_focus() {
         output.response.request_focus();
     }
-}
-
-fn is_fresh_enter(event: &Event) -> bool {
-    matches!(event, Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
 }
 
 fn project_matches(projects: &[String], typed: &str) -> Vec<String> {
@@ -2335,9 +2340,16 @@ mod tests {
     }
 
     #[test]
-    fn a_held_or_modified_enter_never_deletes_a_project() {
+    fn a_held_or_modified_enter_never_deletes() {
         let ctx = egui::Context::default();
         look::install_fonts(&ctx);
+        let ctrl_enter = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
         let mut delete = DeleteView {
             view: demo_view(),
             counts: Vec::new(),
@@ -2349,21 +2361,22 @@ mod tests {
         press(vec![Event::Text("dem".into()), key(Key::Enter)]);
         press(vec![]);
         press(vec![Event::Text("o".into())]);
-        assert!(press(vec![key(Key::Enter)]).is_empty(), "a repeated Enter deleted");
-        press(vec![released(Key::Enter)]);
-        let ctrl = Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::CTRL,
-        };
-        assert!(press(vec![ctrl]).is_empty(), "Ctrl+Enter deleted");
-        press(vec![released(Key::Enter)]);
-        assert!(matches!(
-            press(vec![key(Key::Enter)]).as_slice(),
-            [Action::DeleteProject]
-        ));
+        for target in [DELETE_NAME, "delete-project"] {
+            ctx.memory_mut(|m| m.request_focus(Id::new(target)));
+            press(vec![]);
+            assert!(press(vec![key(Key::Enter)]).is_empty(), "held Enter on {target}");
+            press(vec![released(Key::Enter)]);
+            ctx.memory_mut(|m| m.request_focus(Id::new(target)));
+            press(vec![]);
+            assert!(press(vec![ctrl_enter()]).is_empty(), "Ctrl+Enter on {target}");
+            press(vec![released(Key::Enter)]);
+            ctx.memory_mut(|m| m.request_focus(Id::new(target)));
+            press(vec![]);
+            assert!(
+                matches!(press(vec![key(Key::Enter)]).as_slice(), [Action::DeleteProject]),
+                "fresh Enter on {target}"
+            );
+        }
     }
 
     #[test]
