@@ -4,19 +4,21 @@
 
 ## Using it
 
-`hush-gui` is an optional small window for finding, showing, copying and adding secrets without a terminal. It uses the same vault and key as `hush`, including `HUSH_HOME` and `HUSH_KEY`. Build it with the `gui` feature, and keep `hush` in the same folder, because copying goes through it:
+`hush-gui` is an optional small window for finding, showing, copying, adding and deleting secrets without a terminal. It uses the same vault and key as `hush`, including `HUSH_HOME` and `HUSH_KEY`. Build it with the `gui` feature, and keep `hush` in the same folder, because copying goes through it:
 
 ```sh
 cargo install --path . --features gui    # installs hush and hush-gui
 ```
 
-It keeps running in the background. Ctrl+Alt+H shows or hides it from anywhere, and Esc or clicking elsewhere hides it. Starting `hush-gui` again shows the running window instead of opening a second one; `hush-gui --hidden` starts it without showing it.
+It keeps running in the background. Ctrl+Alt+H shows or hides it from anywhere, and Esc or clicking elsewhere hides it. While a deletion is waiting for confirmation, Esc cancels that first. Starting `hush-gui` again shows the running window instead of opening a second one; `hush-gui --hidden` starts it without showing it.
 
 The three most recently used projects appear as tiles. Other projects appear below them. Type to search project and secret names. Tab accepts the grey completion, Up and Down move the selection, and Enter opens it. A matching secret shows its project and the environment that will open. When a key exists in several environments, the window prefers `dev`.
 
 In a project, choose an environment above the list of names. The eye shows or hides a value. The copy button runs `hush copy` and briefly shows a check mark on success. The same 30-second clipboard clearing applies.
 
 Choose **+** to add a secret. Search for a project or type a new name, then select it with the arrow keys and Enter or click the row. The dice generates a random 16-character value using letters, digits and symbols safe in shells and `.env` files. The large **+** saves to `dev` and creates the project if needed.
+
+To delete a secret, point at its row and click the bin, then **Delete**. Only the environment on screen is affected. To delete a project, click the bin beside its name. The window lists how many secrets each environment holds, and **Delete project** works once you type the project's name. Neither can be undone.
 
 Open **…** in the search bar to choose Desktop (480 × 540) or Compact (400 × 460) and a dark or light theme. Smaller screens start in Compact. The window remembers these display choices on this machine in `hush-gui/display.json` in the local settings folder, separate from the vault.
 

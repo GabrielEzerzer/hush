@@ -34,6 +34,7 @@ const SEARCH: &str = "search";
 const ADD_PROJECT: &str = "add-project";
 const ADD_NAME: &str = "add-name";
 const ADD_VALUE: &str = "add-value";
+const DELETE_NAME: &str = "delete-name";
 const LIST_GAP: f32 = 14.0;
 
 pub struct Shared {
@@ -173,6 +174,7 @@ struct ProjectView {
     highlight: Option<String>,
     opening: bool,
     copied: BTreeMap<String, Instant>,
+    deleting: Option<String>,
 }
 
 impl ProjectView {
@@ -183,6 +185,14 @@ impl ProjectView {
         self.revealed.clear();
         self.copied.clear();
         self.highlight = None;
+        self.deleting = None;
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.names.retain(|n| n != name);
+        self.revealed.remove(name);
+        self.copied.remove(name);
+        self.deleting = None;
     }
 
     fn finish_copy(
@@ -234,11 +244,35 @@ impl AddView {
     }
 }
 
+struct DeleteView {
+    view: ProjectView,
+    counts: Vec<(String, Option<usize>)>,
+    typed: String,
+    focus: bool,
+}
+
 enum View {
     Display,
     Home,
     Project(ProjectView),
     Add(AddView),
+    Delete(DeleteView),
+}
+
+impl View {
+    fn step_back(&mut self) -> bool {
+        match std::mem::replace(self, View::Home) {
+            View::Delete(delete) => *self = View::Project(delete.view),
+            View::Project(view) if view.deleting.is_some() => {
+                *self = View::Project(ProjectView { deleting: None, ..view });
+            }
+            other => {
+                *self = other;
+                return false;
+            }
+        }
+        true
+    }
 }
 
 enum Action {
@@ -255,6 +289,10 @@ enum Action {
     Copy(String),
     Generate,
     Save,
+    Back,
+    DeleteSecret(String),
+    OpenDelete,
+    DeleteProject,
 }
 
 type Copied = (String, String, String, Result<(), String>);
@@ -305,6 +343,10 @@ impl App {
         self.focus_search = true;
         self.had_focus = false;
         self.notice = None;
+        self.load();
+    }
+
+    fn load(&mut self) {
         let loaded = match &self.home {
             Ok(home) => Open::load(home).map_err(|e| format!("{e:#}")),
             Err(e) => Err(e.clone()),
@@ -358,6 +400,7 @@ impl App {
                             opening: true,
                             highlight,
                             copied: BTreeMap::new(),
+                            deleting: None,
                         });
                     }
                     Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
@@ -440,6 +483,57 @@ impl App {
                             );
                         }
                         Err((field, message)) => add.error = Some((field, message, Instant::now())),
+                    }
+                }
+            }
+            Action::Back => {
+                self.notice = None;
+                self.view.step_back();
+            }
+            Action::DeleteSecret(name) => {
+                let Some(open) = &self.open else { return };
+                if let View::Project(view) = &mut self.view {
+                    match open.vault.remove(&view.project, &view.env, &name) {
+                        Ok(()) => {
+                            self.notice = None;
+                            let _ = open.vault.forget_use(&view.project, &view.env, [name.as_str()]);
+                            view.forget(&name);
+                            self.load();
+                        }
+                        Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
+                    }
+                }
+            }
+            Action::OpenDelete => {
+                let Some(open) = &self.open else { return };
+                match std::mem::replace(&mut self.view, View::Home) {
+                    View::Project(mut view) => {
+                        view.revealed.clear();
+                        view.deleting = None;
+                        let envs = open.envs.get(&view.project).map(Vec::as_slice).unwrap_or_default();
+                        let counts = envs
+                            .iter()
+                            .map(|env| (env.clone(), open.names(&view.project, env).ok().map(|n| n.len())))
+                            .collect();
+                        self.notice = None;
+                        self.view = View::Delete(DeleteView {
+                            view,
+                            counts,
+                            typed: String::new(),
+                            focus: true,
+                        });
+                    }
+                    other => self.view = other,
+                }
+            }
+            Action::DeleteProject => {
+                let Some(open) = &self.open else { return };
+                if let View::Delete(delete) = &self.view {
+                    let deleted = vault::delete_project(&open.home, &delete.view.project);
+                    self.load();
+                    match deleted {
+                        Ok(()) => self.apply(ctx, Action::Home),
+                        Err(e) => self.notice = Some((format!("{e:#}"), Instant::now())),
                     }
                 }
             }
@@ -568,7 +662,7 @@ impl App {
             if focused == Some(true) {
                 self.had_focus = true;
             }
-            if escape || (self.had_focus && focused == Some(false)) {
+            if (escape && !self.view.step_back()) || (self.had_focus && focused == Some(false)) {
                 self.hide(ctx);
             } else if let Some(started) = self.focus_started {
                 if self.had_focus || started.elapsed() >= Duration::from_millis(250) {
@@ -635,6 +729,7 @@ impl App {
                         &mut actions,
                     ),
                     View::Project(view) => project_view(ui, view, &mut actions),
+                    View::Delete(delete) => delete_view(ui, delete, &mut actions),
                     View::Add(add) => {
                         if let Some(open) = &self.open {
                             add_view(ui, &open.projects, &open.marks, add, &mut actions);
@@ -721,6 +816,7 @@ enum Button {
     Primary,
     Accent,
     Done,
+    Bin,
 }
 
 fn icon_button(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str, kind: Button) -> Response {
@@ -731,6 +827,10 @@ fn icon_button(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str, kind: Butto
         Button::Quiet => (
             Color32::TRANSPARENT.lerp_to_gamma(c.sub, t),
             c.dim.lerp_to_gamma(c.ink, t),
+        ),
+        Button::Bin => (
+            Color32::TRANSPARENT.lerp_to_gamma(c.sub, t),
+            c.dim.lerp_to_gamma(c.rose, t),
         ),
         Button::Raised => (c.sub.lerp_to_gamma(c.blue, t), c.ink.lerp_to_gamma(c.on, t)),
         Button::Primary => (c.ink.lerp_to_gamma(c.dim, t * 0.3), c.bg),
@@ -757,6 +857,40 @@ fn icon_button(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str, kind: Butto
     named(response, label)
         .on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn delete_button(ui: &Ui, rect: Rect, id: Id, text: &str, name: &str, enabled: bool) -> bool {
+    let c = palette(ui);
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let (bg, fg) = if enabled {
+        (c.rose.lerp_to_gamma(c.ink, hover(ui, &response) * 0.15), c.on)
+    } else {
+        (c.sub, c.dim)
+    };
+    let face = if response.is_pointer_button_down_on() {
+        rect.shrink(1.5)
+    } else {
+        rect
+    };
+    ui.painter().rect_filled(face, 14.0, bg);
+    label(ui, face, text, look::semibold(scale(ui)(17.0, 18.0)), fg, true);
+    focus_ring(ui, &response, 14.0);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
+    let clicked = response.clicked();
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    clicked
+}
+
+fn bin(ui: &Ui, rect: Rect, name: &str, row_hovered: bool) -> bool {
+    let id = Id::new(("bin", name));
+    let label = format!("Delete {name}");
+    if row_hovered || ui.memory(|m| m.has_focus(id)) {
+        icon_button(ui, rect, id, Icon::Bin, &label, Button::Bin).clicked()
+    } else {
+        named(ui.interact(rect, id, Sense::click()), &label).clicked()
+    }
 }
 
 fn eye(ui: &Ui, rect: Rect, name: &str, on: bool) -> bool {
@@ -805,19 +939,33 @@ fn heading(ui: &mut Ui, text: &str, form: bool) {
     ui.add_space(if form { 8.0 } else { s(10.0, 12.0) });
 }
 
-fn header(ui: &mut Ui, text: &str, mark: Option<Mark>, actions: &mut Vec<Action>) {
+fn header(ui: &mut Ui, text: &str, mark: Option<Mark>, back_to: Action, actions: &mut Vec<Action>) {
     let s = scale(ui);
     let side = s(48.0, 54.0);
     let (rect, _) = full_width(ui, side, Sense::hover());
     let back = Rect::from_min_size(rect.min, Vec2::splat(side));
     if icon_button(ui, back, Id::new("back"), Icon::Back, "Back", Button::Raised).clicked() {
-        actions.push(Action::Home);
+        actions.push(back_to);
     }
     let mut title = rect;
     title.set_left(back.right() + 12.0);
     if let Some(mark) = mark {
         look::mark(ui, look::at(title, 15.5), 31.0, mark, palette(ui).bg);
         title.set_left(title.left() + 43.0);
+        let delete = right_square(rect, 44.0, 0.0);
+        title.set_right(delete.left() - 8.0);
+        if icon_button(
+            ui,
+            delete,
+            Id::new("open-delete"),
+            Icon::Bin,
+            "Delete project",
+            Button::Bin,
+        )
+        .clicked()
+        {
+            actions.push(Action::OpenDelete);
+        }
     }
     if label(ui, title, text, look::semibold(s(28.0, 32.0)), palette(ui).ink, false) {
         ui.interact(title, Id::new("title"), Sense::hover()).on_hover_text(text);
@@ -899,7 +1047,7 @@ fn segments(
 }
 
 fn display_view(ui: &mut Ui, preferences: &mut Preferences, actions: &mut Vec<Action>) {
-    header(ui, "Display", None, actions);
+    header(ui, "Display", None, Action::Home, actions);
     heading(ui, "Window size", true);
     let sizes = ["Desktop", "Compact"];
     let compact = preferences.size(ui.input(|i| i.viewport().monitor_size)).x == 400.0;
@@ -1347,7 +1495,7 @@ fn project_row(
 fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) {
     let c = palette(ui);
     let s = scale(ui);
-    header(ui, &view.project, Some(view.mark), actions);
+    header(ui, &view.project, Some(view.mark), Action::Home, actions);
     ui.add_space(s(16.0, 20.0));
     let opening = std::mem::take(&mut view.opening);
     if let Some(i) = segments(ui, ("environments", &view.project), &view.envs, &view.env, opening)
@@ -1361,10 +1509,11 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
         return;
     }
     let mut repaint_in: Option<Duration> = None;
+    let mut asked = None;
     let padding = s(7.0, 10.0);
     let gap = s(5.0, 8.0);
     let side = s(48.0, 54.0);
-    let text_width = ui.available_width() - 2.0 * (padding + gap) - 44.0 - side;
+    let text_width = ui.available_width() - 2.0 * padding - 3.0 * gap - 2.0 * 44.0 - side;
     ScrollArea::vertical()
         .id_salt(("keys", &view.project, &view.env))
         .auto_shrink(false)
@@ -1376,7 +1525,12 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 let mut job = LayoutJob::simple(name.clone(), look::key(s(16.0, 18.0)), c.ink, text_width);
                 job.wrap.break_anywhere = true;
                 let key = ui.painter().layout_job(job);
-                let key_height = s(73.0, 86.0).max(key.size().y + 18.0);
+                let question = (view.deleting.as_ref() == Some(name)).then(|| {
+                    let text = format!("Delete from {}? No undo.", view.env);
+                    ui.painter().layout(text, look::ui(14.0), c.rose, text_width)
+                });
+                let text_height = key.size().y + question.as_ref().map_or(0.0, |q| q.size().y + 4.0);
+                let key_height = s(73.0, 86.0).max(text_height + 18.0);
                 let value = revealed.map(|value| {
                     ui.painter().layout(
                         value.to_string(),
@@ -1391,19 +1545,39 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 if selected && opening {
                     ui.scroll_to_rect(key_row, Some(Align::Center));
                 }
-                if selected {
+                if question.is_some() {
+                    ui.painter().rect_filled(row, 15.0, c.bg.lerp_to_gamma(c.rose, 0.12));
+                } else if selected {
                     row_fill(ui, row, true, 0.0);
                 } else if i > 0 && !previous_selected {
                     divider(ui, row);
                 }
-                previous_selected = selected;
+                previous_selected = selected || question.is_some();
                 let copy = right_square(key_row, side, padding);
                 let show = right_square(key_row, 44.0, padding + side + gap);
-                let pos = pos2(row.left() + padding, key_row.center().y - key.size().y / 2.0);
+                let remove = right_square(key_row, 44.0, padding + side + 2.0 * gap + 44.0);
+                let pos = pos2(row.left() + padding, key_row.center().y - text_height / 2.0);
                 let clip = ui.painter_at(row);
+                let below = pos + vec2(0.0, key.size().y + 4.0);
                 clip.galley(pos, key, c.ink);
                 if let Some(value) = value {
                     clip.galley(pos2(pos.x, key_row.bottom()), value, c.dim);
+                }
+                if let Some(question) = question {
+                    clip.galley(below, question, c.rose);
+                    let cancel = Id::new(("bin", name));
+                    if icon_button(ui, remove, cancel, Icon::Close, "Cancel", Button::Quiet).clicked() {
+                        actions.push(Action::Back);
+                    }
+                    let confirm = Rect::from_min_max(pos2(show.left(), copy.top()), copy.max);
+                    let label = format!("Delete {name} from {}", view.env);
+                    if delete_button(ui, confirm, Id::new(("delete", name)), "Delete", &label, true) {
+                        actions.push(Action::DeleteSecret(name.clone()));
+                    }
+                    continue;
+                }
+                if bin(ui, remove, name, ui.rect_contains_pointer(row)) {
+                    asked = Some(name.clone());
                 }
                 if eye(ui, show, name, revealed.is_some()) {
                     actions.push(Action::Reveal(name.clone()));
@@ -1434,8 +1608,86 @@ fn project_view(ui: &mut Ui, view: &mut ProjectView, actions: &mut Vec<Action>) 
                 }
             }
         });
+    if asked.is_some() {
+        view.deleting = asked;
+        ui.ctx().request_repaint();
+    }
     if let Some(after) = repaint_in {
         ui.ctx().request_repaint_after(after);
+    }
+}
+
+fn delete_view(ui: &mut Ui, delete: &mut DeleteView, actions: &mut Vec<Action>) {
+    let c = palette(ui);
+    let s = scale(ui);
+    let project = &delete.view.project;
+    header(ui, &format!("Delete {project}"), None, Action::Back, actions);
+    heading(ui, "This removes", true);
+    let prompt = ui.painter().layout(
+        format!("Type {project} to confirm"),
+        look::semibold(s(15.0, 16.0)),
+        c.dim,
+        ui.available_width(),
+    );
+    let (field_height, button_height, space) = (s(58.0, 68.0), s(56.0, 66.0), s(14.0, 20.0));
+    let below = 2.0 * space + prompt.size().y + 8.0 + field_height + button_height;
+    ScrollArea::vertical()
+        .id_salt("delete-counts")
+        .auto_shrink([false, true])
+        .max_height(ui.available_height() - below)
+        .show(ui, |ui| {
+            if delete.counts.is_empty() {
+                let (row, _) = full_width(ui, s(38.0, 44.0), Sense::hover());
+                label(ui, row, "No secrets", look::ui(18.0), c.ink, false);
+            }
+            for (i, (env, count)) in delete.counts.iter().enumerate() {
+                let (row, _) = full_width(ui, s(38.0, 44.0), Sense::hover());
+                if i > 0 {
+                    divider(ui, row);
+                }
+                let count = match count {
+                    Some(1) => "1 secret".to_owned(),
+                    Some(n) => format!("{n} secrets"),
+                    None => "unreadable".to_owned(),
+                };
+                let count = ui
+                    .painter()
+                    .text(row.right_center(), Align2::RIGHT_CENTER, count, look::ui(18.0), c.dim);
+                let mut name = row;
+                name.set_right(count.left() - 12.0);
+                label(ui, name, env, look::ui(18.0), c.ink, false);
+            }
+        });
+    ui.add_space(space);
+    let (rect, _) = full_width(ui, prompt.size().y, Sense::hover());
+    ui.painter().galley(rect.min, prompt, c.dim);
+    ui.add_space(8.0);
+    let (field, _) = full_width(ui, field_height, Sense::hover());
+    let backing = ui.painter().add(Shape::Noop);
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let output = text_field(
+        ui,
+        field.shrink2(vec2(15.0, 0.0)),
+        DELETE_NAME,
+        &mut delete.typed,
+        "Project name",
+        look::ui(s(18.0, 20.0)),
+        false,
+    );
+    if std::mem::take(&mut delete.focus) {
+        output.response.request_focus();
+    }
+    ui.painter()
+        .set(backing, look::field(ui, field, output.response.has_focus()));
+    let matches = delete.typed.trim() == project;
+    ui.add_space((ui.available_height() - button_height).max(4.0));
+    let (button, _) = full_width(ui, button_height, Sense::hover());
+    let label = format!("Delete project {project}");
+    let clicked = delete_button(ui, button, Id::new("delete-project"), "Delete project", &label, matches);
+    if matches && (clicked || (enter && output.response.lost_focus())) {
+        actions.push(Action::DeleteProject);
+    } else if enter && output.response.lost_focus() {
+        output.response.request_focus();
     }
 }
 
@@ -1459,7 +1711,7 @@ fn add_view(
     let c = palette(ui);
     let s = scale(ui);
     let height = s(58.0, 68.0);
-    header(ui, "Add secret", None, actions);
+    header(ui, "Add secret", None, Action::Home, actions);
     heading(ui, "Project · dev", true);
     let (project, _) = full_width(ui, height, Sense::hover());
     project_field(ui, project, projects, marks, add);
@@ -1720,6 +1972,7 @@ mod tests {
             highlight: None,
             opening: true,
             copied: BTreeMap::new(),
+            deleting: None,
         }
     }
 
@@ -1884,6 +2137,127 @@ mod tests {
         ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| project_view(ui, view, &mut Vec::new()));
         })
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<Event>, mut draw: impl FnMut(&mut Ui, &mut Vec<Action>)) -> Vec<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 460.0))),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                draw(ui, &mut actions);
+            });
+        });
+        actions
+    }
+
+    fn click(ctx: &egui::Context, pos: egui::Pos2, mut draw: impl FnMut(&mut Ui, &mut Vec<Action>)) -> Vec<Action> {
+        frame(ctx, vec![Event::PointerMoved(pos)], &mut draw);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(ctx, vec![button(true)], &mut draw);
+        frame(ctx, vec![button(false)], &mut draw)
+    }
+
+    fn center(ctx: &egui::Context, id: Id) -> Option<egui::Pos2> {
+        ctx.read_response(id).map(|r| r.rect.center())
+    }
+
+    #[test]
+    fn a_secret_is_deleted_only_by_the_second_button_of_its_own_row() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut view = demo_view();
+        view.names = vec!["FIRST".into(), "SECOND".into()];
+        view.highlight = Some("SECOND".into());
+        frame(&ctx, vec![], |ui, actions| project_view(ui, &mut view, actions));
+        let bin = center(&ctx, Id::new(("bin", "SECOND"))).unwrap();
+        let confirm = Id::new(("delete", "SECOND"));
+
+        assert!(click(&ctx, bin, |ui, a| project_view(ui, &mut view, a)).is_empty());
+        assert_eq!(view.deleting.as_deref(), Some("SECOND"));
+        let again = click(&ctx, bin, |ui, a| project_view(ui, &mut view, a));
+        assert!(
+            matches!(again.as_slice(), [Action::Back]),
+            "a double click on the bin must cancel"
+        );
+
+        assert!(center(&ctx, Id::new(("delete", "FIRST"))).is_none());
+        let confirm = center(&ctx, confirm).unwrap();
+        let confirmed = click(&ctx, confirm, |ui, a| project_view(ui, &mut view, a));
+        assert!(matches!(confirmed.as_slice(), [Action::DeleteSecret(name)] if name == "SECOND"));
+
+        view.forget("SECOND");
+        assert_eq!(view.names, ["FIRST"]);
+        assert!(view.deleting.is_none());
+    }
+
+    #[test]
+    fn a_project_is_deleted_only_once_its_exact_name_is_typed() {
+        let ctx = egui::Context::default();
+        look::install_fonts(&ctx);
+        let mut delete = DeleteView {
+            view: demo_view(),
+            counts: (0..20).map(|i| (format!("env-{i}"), Some(i))).collect(),
+            typed: String::new(),
+            focus: true,
+        };
+        let button = Id::new("delete-project");
+        frame(&ctx, vec![], |ui, a| delete_view(ui, &mut delete, a));
+        let pos = center(&ctx, button).unwrap();
+        assert_eq!(ctx.read_response(button).unwrap().rect.bottom(), 460.0);
+
+        for (typed, allowed) in [
+            ("", false),
+            ("dem", false),
+            ("Demo", false),
+            ("demos", false),
+            ("demo", true),
+        ] {
+            delete.typed = typed.into();
+            let clicked = click(&ctx, pos, |ui, a| delete_view(ui, &mut delete, a));
+            assert_eq!(
+                matches!(clicked.as_slice(), [Action::DeleteProject]),
+                allowed,
+                "click on {typed:?}"
+            );
+            delete.focus = true;
+            frame(&ctx, vec![], |ui, a| delete_view(ui, &mut delete, a));
+            let entered = frame(&ctx, vec![key(Key::Enter)], |ui, a| delete_view(ui, &mut delete, a));
+            assert_eq!(
+                matches!(entered.as_slice(), [Action::DeleteProject]),
+                allowed,
+                "Enter on {typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn going_back_leaves_a_deletion_before_it_hides_the_window() {
+        let mut view = View::Project(demo_view());
+        assert!(!view.step_back());
+        if let View::Project(project) = &mut view {
+            project.deleting = Some("TOKEN".into());
+        }
+        assert!(view.step_back());
+        assert!(matches!(&view, View::Project(project) if project.deleting.is_none()));
+        let mut view = View::Delete(DeleteView {
+            view: demo_view(),
+            counts: Vec::new(),
+            typed: "demo".into(),
+            focus: false,
+        });
+        assert!(view.step_back());
+        assert!(matches!(&view, View::Project(project) if project.project == "demo"));
+        assert!(!view.step_back());
     }
 
     #[test]

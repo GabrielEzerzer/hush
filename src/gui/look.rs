@@ -245,6 +245,8 @@ pub enum Icon {
     Next,
     Hide,
     More,
+    Bin,
+    Close,
 }
 
 pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -315,6 +317,17 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
             for x in [5.0, 12.0, 19.0] {
                 painter.circle_filled(p(x, 12.0), 1.65 * scale, color);
             }
+        }
+        Icon::Bin => {
+            line(&[(4.0, 6.5), (20.0, 6.5)], 2.0);
+            line(&[(9.0, 6.5), (9.0, 4.0), (15.0, 4.0), (15.0, 6.5)], 2.0);
+            line(&[(6.0, 6.5), (7.0, 20.0), (17.0, 20.0), (18.0, 6.5)], 2.0);
+            line(&[(10.0, 10.5), (10.0, 16.0)], 2.0);
+            line(&[(14.0, 10.5), (14.0, 16.0)], 2.0);
+        }
+        Icon::Close => {
+            line(&[(6.0, 6.0), (18.0, 18.0)], 2.0);
+            line(&[(18.0, 6.0), (6.0, 18.0)], 2.0);
         }
         Icon::Next => line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)], 1.85),
         Icon::Back => line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)], 2.2),

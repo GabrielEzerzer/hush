@@ -276,11 +276,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Rm { ref name } => {
             let (vault, project, env) = open(&cli, home)?;
-            vault.update(&project, &env, |s| {
-                s.remove(name)
-                    .map(drop)
-                    .with_context(|| format!("no secret {name} in {project}/{env}"))
-            })?;
+            vault.remove(&project, &env, name)?;
             if let Err(e) = vault.forget_use(&project, &env, [name.as_str()]) {
                 eprintln!("{}: last-use time not removed: {e}", paint(BRAND, "hush"));
             }

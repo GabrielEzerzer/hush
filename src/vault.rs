@@ -562,6 +562,14 @@ impl Vault {
         Ok(out)
     }
 
+    pub fn remove(&self, project: &str, env: &str, name: &str) -> Result<()> {
+        self.update(project, env, |s| {
+            s.remove(name)
+                .map(drop)
+                .with_context(|| format!("no secret {name} in {project}/{env}"))
+        })
+    }
+
     pub fn last_used(&self) -> Result<Usage> {
         let path = self.home.join(USAGE_FILE);
         let data = match fs::read(&path) {
