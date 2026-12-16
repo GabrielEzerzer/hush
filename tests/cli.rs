@@ -746,12 +746,12 @@ fn import_refuses_unescaped_dollar_and_writes_nothing() {
     }
     fs::write(
         &src,
-        "# costs $5\nA=1 # see $HOME\nB=2  # two spaces, $HOME\nC='\\' # $HOME'\n",
+        "# costs $5\nA=1 # see $HOME\nB=2  # two spaces, $HOME\nC='\\' # $HOME'\nD=#$HOME\nexport E = \u{a0}\u{a0}# $HOME\n",
     )
     .unwrap();
     env.hush(&["import", src.to_str().unwrap()])
         .ok()
-        .stderr_has("Imported 3 secrets into");
+        .stderr_has("Imported 5 secrets into");
     assert_eq!(env.get(&["C"]), "\\");
 }
 

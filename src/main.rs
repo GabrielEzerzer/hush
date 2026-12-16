@@ -605,9 +605,16 @@ fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usiz
         Double,
         Single,
     }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Place {
+        Key,
+        ValueStart,
+        Value,
+    }
     let mut split = Split::Complete;
     let (mut quote, mut escaped, mut after_space, mut parsed, mut blank) = (Quote::None, false, false, false, true);
     let (mut line, mut start, mut start_line) = (1, 0, 1);
+    let mut place = Place::Key;
     let mut out = Vec::new();
     for (i, c) in text.char_indices() {
         split = match (split, c) {
@@ -633,7 +640,7 @@ fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usiz
                 match (&quote, c) {
                     (Quote::Single, '\'') | (Quote::Double, '"') => quote = Quote::None,
                     (Quote::Single, _) => {}
-                    (Quote::None, '#') if after_space => parsed = true,
+                    (Quote::None, '#') if after_space || place == Place::ValueStart => parsed = true,
                     (Quote::None, '\'') => quote = Quote::Single,
                     (Quote::None, '"') => quote = Quote::Double,
                     (_, '\\') => escaped = true,
@@ -646,11 +653,16 @@ fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usiz
                 file.display()
             );
             after_space = !literal && quote == Quote::None && (c == ' ' || c == '\t');
+            place = match (place, c) {
+                (Place::Key, '=') => Place::ValueStart,
+                (Place::ValueStart, c) if !c.is_whitespace() => Place::Value,
+                (place, _) => place,
+            };
         }
         if c == '\n' {
             if matches!(split, Split::Complete | Split::Comment) {
                 out.push((start_line, &text[start..=i]));
-                (start, start_line, split) = (i + 1, line + 1, Split::Complete);
+                (start, start_line, split, place) = (i + 1, line + 1, Split::Complete, Place::Key);
                 (quote, escaped, after_space, parsed, blank) = (Quote::None, false, false, false, true);
             }
             line += 1;
@@ -742,8 +754,24 @@ mod tests {
         }
     }
 
+    fn parsed_with_dollars_as_n(text: &str) -> Option<Vec<(String, String)>> {
+        dotenvy::from_read_iter(text.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .map(|p| p.into_iter().map(|(k, v)| (k, v.replace(['$', '\n'], "n"))).collect())
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 10_000, ..seeded() })]
+
+        #[test]
+        fn a_file_with_no_expanding_dollar_passes_the_scanner(value in "[A'\\\\\"$# \t\r{}\u{a0}\n]{0,12}") {
+            let text = format!("A={value}\n");
+            let parsed = parsed_with_dollars_as_n(&text);
+            if parsed.is_some() && parsed == parsed_with_dollars_as_n(&text.replace('$', "n")) {
+                prop_assert!(dotenv_entries(std::path::Path::new("x.env"), &text).is_ok(), "{:?}", text);
+            }
+        }
 
         #[test]
         fn a_file_the_scanner_passes_never_expands_a_dollar(
@@ -752,12 +780,6 @@ mod tests {
             let text: String = values.iter().map(|v| format!("A={v}\n")).collect();
             let Ok(entries) = dotenv_entries(std::path::Path::new("x.env"), &text) else {
                 return Ok(());
-            };
-            let parsed_with_dollars_as_n = |s: &str| {
-                dotenvy::from_read_iter(s.as_bytes())
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-                    .map(|p| p.into_iter().map(|(k, v)| (k, v.replace(['$', '\n'], "n"))).collect::<Vec<_>>())
             };
             for (_, entry) in entries {
                 prop_assert_eq!(
