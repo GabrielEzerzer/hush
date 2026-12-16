@@ -76,7 +76,7 @@ enum Cmd {
     },
     #[command(subcommand, about = "List, create or delete projects")]
     Project(ProjectCmd),
-    #[command(about = "Store a secret, reading the value from a hidden prompt or from stdin")]
+    #[command(about = "Store a secret from a hidden prompt or stdin, or generate one")]
     Set {
         name: String,
         #[arg(
@@ -220,7 +220,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let replaced = vault.update(&project, &env, |s| {
                 ensure!(
                     !random || !s.contains_key(name),
-                    "{name} is already in {project}/{env}; remove it with `hush rm` before generating a new value"
+                    "{name} is already in {project}/{env}; nothing stored"
                 );
                 check_case_clash(s.keys().map(String::as_str), name, &format!("{project}/{env}"))?;
                 Ok(s.insert(name.clone(), value).is_some())

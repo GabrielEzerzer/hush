@@ -16,7 +16,7 @@ The three most recently used projects appear as tiles. Other projects appear bel
 
 In a project, choose an environment above the list of names. The eye shows or hides a value. The copy button runs `hush copy` and briefly shows a check mark on success. The same 30-second clipboard clearing applies.
 
-Choose **+** to add a secret. Search for a project or type a new name, then select it with the arrow keys and Enter or click the row. The dice generates a random 16-character value using letters, digits and symbols safe in shells and `.env` files. The large **+** saves to `dev` and creates the project if needed.
+Choose **+** to add a secret. Search for a project or type a new name, then select it with the arrow keys and Enter or click the row. The dice generates a random 16-character value of letters, digits and symbols. The large **+** saves to `dev` and creates the project if needed.
 
 To delete a secret, point at its row and click the bin, then **Delete**. Only the environment on screen is affected. To delete a project, click the bin beside its name. The window lists how many secrets each environment holds, and **Delete project** works once you type the project's name. Neither can be undone.
 
