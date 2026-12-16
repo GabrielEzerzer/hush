@@ -20,7 +20,7 @@ Choose **+** to add a secret. Search for a project or type a new name, then sele
 
 To delete a secret, point at its row and click the bin, then **Delete**. Only the environment on screen is affected. To delete a project, click the bin beside its name. The window lists how many secrets each environment holds, and **Delete project** works once you type the project's name. Neither can be undone.
 
-Open **…** in the search bar to choose Desktop (480 × 540) or Compact (400 × 460) and a dark or light theme. Smaller screens start in Compact. The window remembers these display choices on this machine in `hush-gui/display.json` in the local settings folder, separate from the vault.
+Open **…** in the search bar to choose Desktop (480 × 540) or Compact (400 × 460) and a dark or light theme. Smaller screens start in Compact. The window remembers these display choices on this machine in `hush-gui/display.json` in the local settings folder, separate from the vault. Pages slide in briefly as you move between them; on Windows, turning off **Animation effects** in the accessibility settings turns this off too.
 
 Each time the window hides, it drops the vault key and every value it decrypted, and reads the vault again when it is shown. It is meant for a person at the screen: it shows `prod` environments without `--allow-prod`, and the `CLAUDECODE` refusals don't apply to it.
 
