@@ -39,6 +39,7 @@ Any program works the same way: `hush run -- python main.py`, `hush run -- cargo
 | `hush project create <name>` | Create an empty project |
 | `hush project delete <name>` | Delete a project and its secrets, after you type its name |
 | `hush set NAME` | Store a secret. The value comes from a hidden prompt or from stdin, never from the command line |
+| `hush set NAME --generate` | Store a random 16-character value of letters, digits and symbols without showing it. It never replaces an existing secret |
 | `hush get NAME` | Print one value. When the output is piped, as in `hush get KEY \| vercel env add KEY production`, it has no trailing newline; in a terminal it does |
 | `hush copy NAME` | Put one value on the clipboard without printing it. It is cleared after 30 s, unless something else was copied since. If the background helper is stopped before then, the value stays on the clipboard |
 | `hush list` | List secret names, never values |

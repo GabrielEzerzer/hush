@@ -280,6 +280,24 @@ fn set_get_list_rm() {
 }
 
 #[test]
+fn a_generated_value_is_stored_unseen_and_never_replaces_a_secret() {
+    let env = Env::with_project("demo");
+    let mut agent = env.cmd(KEY_A);
+    agent.env("CLAUDECODE", "1");
+    let run = env.run_with(agent, &["set", "API_KEY", "--generate"], None).ok();
+    let value = env.get(&["API_KEY"]);
+    assert_eq!(value.len(), 16);
+    assert!(!contains(&run.out.stdout, value.as_bytes()));
+    assert!(!contains(&run.out.stderr, value.as_bytes()));
+    env.hush(&["set", "API_KEY", "--generate"])
+        .fails()
+        .stderr_has("API_KEY is already in demo/dev");
+    assert_eq!(env.get(&["API_KEY"]), value);
+    env.hush(&["set", "OTHER", "--generate"]).ok();
+    assert_ne!(env.get(&["OTHER"]), value);
+}
+
+#[test]
 fn windows_line_endings_on_stdin_are_stripped_once() {
     let env = Env::with_project("demo");
     env.hush_in(&["set", "A"], "value\r\n").ok();
