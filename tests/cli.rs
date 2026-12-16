@@ -280,6 +280,24 @@ fn set_get_list_rm() {
 }
 
 #[test]
+fn a_generated_value_is_stored_unseen_and_never_replaces_a_secret() {
+    let env = Env::with_project("demo");
+    let mut agent = env.cmd(KEY_A);
+    agent.env("CLAUDECODE", "1");
+    let run = env.run_with(agent, &["set", "API_KEY", "--generate"], None).ok();
+    let value = env.get(&["API_KEY"]);
+    assert_eq!(value.len(), 16);
+    assert!(!contains(&run.out.stdout, value.as_bytes()));
+    assert!(!contains(&run.out.stderr, value.as_bytes()));
+    env.hush(&["set", "API_KEY", "--generate"])
+        .fails()
+        .stderr_has("API_KEY is already in demo/dev");
+    assert_eq!(env.get(&["API_KEY"]), value);
+    env.hush(&["set", "OTHER", "--generate"]).ok();
+    assert_ne!(env.get(&["OTHER"]), value);
+}
+
+#[test]
 fn windows_line_endings_on_stdin_are_stripped_once() {
     let env = Env::with_project("demo");
     env.hush_in(&["set", "A"], "value\r\n").ok();
@@ -449,6 +467,23 @@ fn exit_with(code: i32) -> Vec<String> {
     vec!["sh".into(), "-c".into(), format!("exit {code}")]
 }
 
+#[cfg(windows)]
+fn check_var(name: &str, expected: &str) -> Vec<String> {
+    vec![
+        "cmd".into(),
+        "/C".into(),
+        format!("if %{name}%=={expected} (exit 0) else (exit 3)"),
+    ]
+}
+#[cfg(not(windows))]
+fn check_var(name: &str, expected: &str) -> Vec<String> {
+    vec![
+        "sh".into(),
+        "-c".into(),
+        format!("[ \"${name}\" = {expected} ] || exit 3"),
+    ]
+}
+
 fn run_args(cmd: &[String]) -> Vec<&str> {
     let mut v = vec!["run", "--"];
     v.extend(cmd.iter().map(String::as_str));
@@ -476,6 +511,51 @@ fn run_injects_secrets_and_passes_the_exit_code_through() {
     env.hush(&["run", "--", "definitely-not-a-command-zqx"])
         .fails()
         .stderr_has("command not found");
+}
+
+#[test]
+fn get_and_run_record_last_use_and_a_failed_record_only_warns() {
+    let env = Env::with_project("demo");
+    env.set(&["LAST_USE_NAME"], "v1");
+    env.hush(&["list"]).ok();
+    let usage = env.home.path().join("usage.hush");
+    assert!(!usage.exists(), "set or list recorded a use");
+
+    assert_eq!(env.get(&["LAST_USE_NAME"]).trim_end(), "v1");
+    let after_get = fs::read(&usage).unwrap();
+    assert!(after_get.starts_with(b"HUSH1"));
+    assert!(!contains(&after_get, b"LAST_USE_NAME"));
+    env.hush(&run_args(&exit_with(0))).ok();
+    assert_ne!(fs::read(&usage).unwrap(), after_get, "run did not record");
+
+    fs::remove_file(&usage).unwrap();
+    fs::create_dir(&usage).unwrap();
+    let r = env.hush(&["get", "LAST_USE_NAME"]).ok();
+    assert_eq!(r.stdout().trim_end(), "v1");
+    assert_eq!(r.stderr().lines().count(), 1, "{}", r.stderr());
+    r.stderr_has("last-use time not saved");
+    env.hush(&run_args(&exit_with(0)))
+        .ok()
+        .stderr_has("last-use time not saved");
+}
+
+#[test]
+fn a_held_usage_lock_only_delays_get_and_run_briefly() {
+    use std::time::{Duration, Instant};
+
+    let env = Env::with_project("demo");
+    env.set(&["LOCKED_USE"], "v1");
+    let lock = fs::File::create(env.home.path().join("usage.lock")).unwrap();
+    lock.lock().unwrap();
+    let started = Instant::now();
+    let r = env.hush(&["get", "LOCKED_USE"]).ok();
+    assert_eq!(r.stdout().trim_end(), "v1");
+    r.stderr_has("last-use time not saved");
+    env.hush(&run_args(&exit_with(0)))
+        .ok()
+        .stderr_has("last-use time not saved");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    drop(lock);
 }
 
 #[test]
@@ -850,6 +930,7 @@ fn an_agent_shell_cannot_print_values_or_unlock_prod() {
     let env = Env::with_project("demo");
     env.set(&["A"], "1");
     env.set(&["-e", "prod", "A"], "live");
+    env.set(&["B"], "agent-only-zq7");
     let agent = |args: &[&str]| {
         let mut c = env.cmd(KEY_A);
         c.env("CLAUDECODE", "1");
@@ -868,11 +949,65 @@ fn an_agent_shell_cannot_print_values_or_unlock_prod() {
         .stderr_has("AI agent");
     assert_eq!(
         agent(&["list"]).ok().stdout(),
-        "A
-",
+        "A\nB\n",
         "names stay available to agents"
     );
-    agent(&run_args(&exit_with(0))).ok();
+    let used = agent(&run_args(&check_var("B", "agent-only-zq7"))).ok();
+    assert_eq!(used.out.status.code(), Some(0), "the child did not get the value");
+    assert!(
+        !contains(&used.out.stdout, b"agent-only-zq7") && !contains(&used.out.stderr, b"agent-only-zq7"),
+        "hush printed the value"
+    );
+}
+
+#[test]
+fn copy_in_an_agent_shell_shows_no_value_and_returns_at_once() {
+    use std::time::{Duration, Instant};
+
+    let env = Env::with_project("demo");
+    env.set(&["TOKEN"], "clip-only-zq7");
+    env.set(&["-e", "prod", "TOKEN"], "live-zq7");
+    let agent = |args: &[&str]| {
+        let mut c = env.cmd(KEY_A);
+        c.env("CLAUDECODE", "1");
+        env.run_with(c, args, None)
+    };
+    let shows_no_value = |r: &Run| {
+        for value in [&b"clip-only-zq7"[..], b"live-zq7"] {
+            assert!(
+                !contains(&r.out.stdout, value) && !contains(&r.out.stderr, value),
+                "a value was printed"
+            );
+        }
+    };
+
+    let started = Instant::now();
+    let r = agent(&["copy", "TOKEN"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "hush copy held the agent's pipes for {:?}",
+        started.elapsed()
+    );
+    shows_no_value(&r);
+    assert_eq!(r.stdout(), "");
+    if r.out.status.success() {
+        assert_eq!(r.stderr(), "Copied TOKEN from demo/dev; clears in 30 s.\n");
+        let on_board = arboard::Clipboard::new().unwrap().get_text().unwrap();
+        assert!(on_board == "clip-only-zq7", "the clipboard does not hold the value");
+    } else {
+        let r = r.stderr_has("clipboard");
+        assert_eq!(r.stderr().lines().count(), 1, "{}", r.stderr());
+    }
+
+    for (args, why) in [
+        (&["copy", "NOPE"][..], "no secret NOPE in demo/dev"),
+        (&["-e", "prod", "copy", "TOKEN"], "--allow-prod"),
+        (&["-e", "prod", "--allow-prod", "copy", "TOKEN"], "AI agent"),
+    ] {
+        let r = agent(args);
+        shows_no_value(&r);
+        r.fails().stderr_has(why);
+    }
 }
 
 #[test]

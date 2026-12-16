@@ -1,170 +1,89 @@
 # hush
 
-> **Read this first.** hush is a personal project. It has not been audited and has not had a professional security review. Don't rely on it for high-stakes secrets. It comes with no warranty of any kind; see the licence files. The section [What hush does not protect against](#what-hush-does-not-protect-against) lists known limits.
+hush keeps every project's secrets in one encrypted vault outside your repos and hands them to your apps when they start, so no `.env` file sits in a repo and an AI coding agent can run your app without seeing a value.
 
-hush keeps every project's secrets in one encrypted vault that lives outside all repos. Each project has its own space in the vault, split into environments such as `dev` and `prod`. Apps get their secrets when they start, through `hush run`, so no file with real values ever sits in a repo.
+> hush is a personal project. It has not been audited or had a professional security review, so don't rely on it for high-stakes secrets. It comes with no warranty; see the licence files and [what hush does not protect against](#what-hush-does-not-protect-against).
 
 ![A terminal session: hush init, a secret piped in from a file, hush list, hush run passing the secret to an app, and hush get refused inside an AI agent's shell](docs-assets/demo.gif)
 
-The demo uses a throwaway vault and fake values. [`docs-assets/demo.tape`](docs-assets/demo.tape) records it with [vhs](https://github.com/charmbracelet/vhs).
+## Features
 
-## Platform status
+- **One vault for every project.** Each project has its own environments, such as `dev` and `prod`. A repo commits a one-line `hush.toml` that names its project, so every checkout and worktree finds the same secrets.
+- **No `.env` files.** `hush run -- npm run dev` starts the app with its secrets as environment variables. `hush import .env.local` moves an existing file into the vault.
+- **Safe with coding agents.** An agent can list names, run the app and copy a value without seeing it. In Claude Code's shells hush refuses to print values.
+- **A guard on production.** The `hush` command won't read an environment whose name starts with `prod` unless you pass `--allow-prod`, so a test or seed script can't pick up production credentials by accident.
+- **A clipboard that cleans up.** `hush copy` keeps the value out of clipboard history and clears it after 30 s.
+- **A desktop window.** Ctrl+Alt+H opens a search over every project and secret, where you can show, copy or add a value without a terminal.
+- **Windows, macOS and Linux.** The key lives in the OS keychain, and a recovery key restores it on a new machine.
 
-| Platform | Key storage | Status |
-|---|---|---|
-| Windows | Windows Credential Manager | Tested; this is the platform hush is used on |
-| macOS | Keychain | Built and tested in CI, but the Keychain code has not been tried on a real Mac |
-| Linux | Secret Service (GNOME Keyring, KWallet) | Tested in CI against GNOME Keyring. Headless machines, WSL and containers usually have no Secret Service; set `HUSH_KEY` there |
+## Desktop window
 
-The tests run on all three in CI. They use `HUSH_KEY`, so they never touch a keychain, except one Linux check that stores, reuses and recovers the key through a throwaway GNOME Keyring.
+![The hush window: recent projects as tiles, a search for "stri" that completes to STRIPE_SECRET_KEY in web-shop, and the web-shop dev secrets with show and copy buttons](docs-assets/gui.gif)
+
+The window stays resident and costs almost nothing until you call it. Measured on Windows, release build:
+
+| | `hush-gui` |
+|---|---:|
+| Hotkey to window | 41 ms |
+| Memory while hidden | 1.0 MB |
+| Memory while shown | about 5 MB |
+| CPU while hidden | 0% |
+| Size of `hush-gui.exe` | 1.5 MB |
+
+Each time the window hides, it drops the vault key and every value it decrypted. [docs/desktop-window.md](docs/desktop-window.md) covers the shortcuts, the settings and how these numbers were measured.
 
 ## Install
 
-**Prebuilt binaries.** Download the archive for your platform from the [Releases page](https://github.com/GabrielEzerzer/hush/releases), unpack it, and put `hush` (`hush.exe` on Windows) somewhere on your `PATH`. Each release has a `SHA256SUMS` file to check the download against.
-
-**With Cargo.** hush is not on crates.io yet, so install it straight from this repo. The command it installs is `hush`.
+Download the archive for your platform from the [Releases page](https://github.com/GabrielEzerzer/hush/releases), unpack it, and put `hush` on your `PATH`. Releases after v0.1.0 also hold `hush-gui`; keep it beside `hush`. Or build both with Cargo (Rust 1.89 or newer):
 
 ```sh
-cargo install --git https://github.com/GabrielEzerzer/hush --locked
+cargo install --git https://github.com/GabrielEzerzer/hush --locked --features gui
 ```
 
-**From source.** You need Rust 1.89 or newer. On Linux you also need a C compiler, which builds the bundled D-Bus library hush uses to reach the Secret Service.
+Leave out `--features gui` for the command line only. [docs/install.md](docs/install.md) covers checksums, building from source and each platform's status.
+
+## Quickstart
 
 ```sh
-git clone https://github.com/GabrielEzerzer/hush
-cd hush
-cargo install --path .        # puts hush in ~/.cargo/bin
-```
-
-## First-time setup
-
-```sh
-hush setup
+hush setup                    # creates the vault and a key in the OS keychain
 hush recovery-key             # save the key it prints in your password manager
-```
-
-`hush setup` creates the vault at `%APPDATA%\hush` (macOS: `~/Library/Application Support/hush`, Linux: `~/.local/share/hush`) and a random 256-bit key, which it stores in Windows Credential Manager (macOS: Keychain, Linux: the Secret Service, such as GNOME Keyring or KWallet). Without the recovery key, losing the keychain entry means losing every secret, so save it before you store anything.
-
-On Linux, hush needs a desktop session with a running keyring. Without one, `hush setup` stops with an error that points to [Machines without a keychain](#machines-without-a-keychain). If the keyring is locked or has no default collection, hush asks you to unlock or create one, or to set `HUSH_KEY`.
-
-## Using it in a project
-
-```sh
 cd my-app
-hush init                     # writes hush.toml, creates the project in the vault, adds .env patterns to .gitignore
+hush init                     # links the repo to the vault; commit the hush.toml it writes
 hush set STRIPE_KEY           # prompts for the value without echoing it
-hush import .env.local        # or move an existing .env file in, then delete the file
-hush run -- npm run dev       # starts the app with the secrets in its environment
+hush run -- npm run dev       # starts the app with its secrets
 ```
 
-Commit `hush.toml`. It only names the vault project (`project = "my-app"`), and it is how every checkout and worktree of the repo finds its secrets. hush looks for it in the current folder and every folder above it, up to the repo root (the first folder that holds `.git`), so a stray `hush.toml` above the repo is ignored.
+## How it works
 
-Point the scripts that need secrets at `hush run` so nobody has to remember it:
+- Each project and environment is one file in the vault folder, encrypted with XChaCha20-Poly1305 under a random 256-bit key. The key lives in Windows Credential Manager, the macOS Keychain or the Linux Secret Service, never next to the vault.
+- `hush run` decrypts one environment and passes its values to the program as environment variables, so they are never written to disk.
+- `hush set` reads a value from a hidden prompt or from stdin, never from the command line, so values stay out of shell history and process listings.
 
-```json
-"scripts": {
-  "dev": "hush run -- next dev",
-  "build": "next build",
-  "test": "vitest"
-}
-```
+## Limits
 
-Only `dev` and scripts that need secrets go through `hush run`. Keep `build`, and tests that need no secrets, as plain commands, so CI, Vercel and cloud sandboxes, which have no vault, can still run them.
-
-Any program works the same way: `hush run -- python main.py`, `hush run -- cargo run`, `hush run -- supabase start`. The app reads its secrets from environment variables as it already does. A value in the vault takes precedence over a variable of the same name already set in the shell. The program's exit code is passed back, and Ctrl+C reaches the program, which decides when to stop. On macOS and Linux, hush replaces itself with the program, so the program keeps hush's process ID and gets every signal sent to it. On Windows, `hush run` finds `.cmd` and `.bat` shims on `PATH`, so `npm`, `npx` and `pnpm` work by name. If `HUSH_KEY` is set in the shell, `hush run` removes it from the program's environment, since the program never needs the vault key.
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `hush setup [--recover]` | Create the vault and key, or restore the key on a new machine |
-| `hush recovery-key` | Show the key's recovery form (interactive terminal only) |
-| `hush init [name]` | Link the current repo to a vault project |
-| `hush project list` | List projects and the environments that hold secrets |
-| `hush project create <name>` | Create an empty project |
-| `hush project delete <name>` | Delete a project and its secrets, after you type its name |
-| `hush set NAME` | Store a secret. The value comes from a hidden prompt or from stdin, never from the command line |
-| `hush get NAME` | Print one value. When the output is piped, as in `hush get KEY \| vercel env add KEY production`, it has no trailing newline; in a terminal it does |
-| `hush list` | List secret names, never values |
-| `hush rm NAME` | Remove a secret |
-| `hush import FILE` | Copy every variable in a `.env` file into the vault |
-| `hush export [--format dotenv\|json]` | Print every secret, for copying into a hosting platform's settings |
-| `hush run -- CMD...` | Run a command with the secrets in its environment |
-
-Every command takes `-p/--project` (default: the project in `hush.toml`) and `-e/--env` (default: `dev`). `HUSH_PROJECT` and `HUSH_ENV` set the same things. `hush init` is the exception: it ignores `HUSH_PROJECT`, so a value left over from another repo can't link this one to the wrong project. Pass the name, as in `hush init NAME` or `hush init -p NAME`.
-
-Without a name, `hush init` uses the main checkout's folder name in lowercase, so running it in a worktree such as `web-app-fix-x` still picks `web-app`. In a subfolder such as `app/` it gives that app its own project, `web-app-app`.
-
-To pipe a value in, for example from a script: `printf '%s' "$VALUE" | hush set NAME`. One trailing newline (or CRLF) is removed. An empty value is refused and the stored secret stays as it was.
-
-Secret names that differ only in case, such as `db_url` and `DB_URL`, are refused in one environment, because Windows treats them as one variable.
-
-`hush set` and `hush import` refuse names that decide which code a program loads when it starts: `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `BASH_ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT`, `COMSPEC`, and every name starting with `npm_config_`, which npm reads as its settings. Case does not matter. A dotenv library reads its file after the program has started, so these lines do little there, but `hush run` sets them before the program starts, where a value from an untrusted `.env` file could run code. Set them in your shell or start script instead. The list is not complete; see the last item under [What hush does not protect against](#what-hush-does-not-protect-against).
-
-`hush import` refuses a file that holds a `$` outside single quotes, unless it is escaped as `\$` or sits in a comment. Dotenv parsers replace `$NAME` and `${NAME}` with variables from the environment, so such a file could copy `HUSH_KEY` or a shell token into a stored value. As a second safeguard, `hush import` empties its own environment before it parses the file, so a `$` the check misses has nothing to copy. The error names the line; single-quote the value or escape the `$`, then import again. Nothing is written until the whole file passes. Parse errors name the file and line but never show the line's content, since it may hold a value. A UTF-8 byte order mark at the start of the file, which some Windows editors add, is ignored.
-
-## Environments
-
-Each project has as many environments as you need. `dev` is the default. Give production environments a name that starts with `prod`, such as `prod`, `production` or `prod-eu`: hush refuses to read any environment whose name starts with `prod` (`get`, `export`, `run`) unless you pass `--allow-prod`, so a test or seed script can't pick up production credentials by accident. Listing names and storing values in them needs no flag.
-
-## How secrets are protected
-
-- **At rest.** Each project and environment is one file, `projects/<project>/<env>.hush`, encrypted with XChaCha20-Poly1305 under the vault key. Secret names and values are both inside the encrypted part. Project and environment names are folder and file names, so they are visible.
-- **The key** is random and lives in the OS keychain, not next to the vault. Copying the vault folder without the key gives an attacker nothing they can read.
-- **Tampering.** A modified file fails to decrypt. Each file is bound to its project and environment, so a file copied over another project's or another environment's file is rejected rather than read.
-- **Writes** take a per-project lock and replace the file through a rename, so concurrent `hush set` calls don't lose each other's changes and a crash never leaves a half-written file. A wrong key or a damaged file stops the write before anything changes.
-- **Command lines.** `hush set` never takes the value as an argument, so values don't end up in shell history or process listings.
+The desktop window has only been run on Windows, and the macOS Keychain code has not been tried on a real Mac.
 
 ### What hush does not protect against
 
 - Malware running as your user. It can ask the keychain for the key, as hush does.
 - The app itself. Once `hush run` starts a program, that program has the values in its environment and can print or log them, as it could with a `.env` file.
 - Anyone who reads the output of `hush get` or `hush export`.
+- Programs that read the clipboard while `hush copy` holds a value, and wherever the value is pasted in those 30 s. Clipboard history tools that ignore its "don't record this" markers keep their own copy.
+- Copies the desktop window's UI library makes of text it draws and of what is typed into a field. They are freed without being zeroised ([#33](https://github.com/GabrielEzerzer/hush/issues/33)).
 - Rollback or deletion of a file. Each environment file is checked on its own, so restoring an older copy of an environment file, or deleting it, is not detected. An older copy decrypts and its old values are used.
-- Every startup variable. The refused list above covers common loaders, not every runtime's variables, such as `RUBYOPT`, `PERL5OPT`, `DOTNET_STARTUP_HOOKS` or `PYTHONPATH`, so review a `.env` file from someone else before importing it. A name stored before hush began refusing it still reaches `hush run`; remove it with `hush rm` ([#31](https://github.com/GabrielEzerzer/hush/issues/31)).
-
-## Rules for AI agents
-
-hush is built so a coding agent can work in a repo that uses secrets without ever seeing them. When an agent runs a command, its output goes into the model's context and is sent to the model provider. So agents may use `hush init`, `hush list`, `hush import`, `hush run`, and `hush set` with the value piped in from a file the user provided, but they must never see a value. Put these rules in your agent's instructions file (for example `CLAUDE.md` or `AGENTS.md`).
-
-hush enforces part of this itself. When `CLAUDECODE` is set to a non-empty value, as it is in every shell Claude Code starts, hush refuses `get`, `export`, `recovery-key` and `--allow-prod`. Other agents don't set `CLAUDECODE`; to get the same refusals with them, set `CLAUDECODE=1` in the environment the agent's shell starts with.
-
-This guards against accidents, not against an agent working around it: it can't stop `hush run` from starting a program that prints its environment. These rules depend on the agent cooperating. An agent's shell runs as your user, and any process running as your user can read the vault key from the OS keychain and decrypt the vault itself.
-
-## A new machine
-
-Copy the vault folder (`%APPDATA%\hush`, `~/Library/Application Support/hush` or `~/.local/share/hush`, or `HUSH_HOME` if you set it) across, install hush, and run `hush setup --recover`, which asks for the recovery key and puts it in the new machine's keychain.
 
 ## Machines without a keychain
 
-On a Linux server or container, in WSL, in CI or in a cloud sandbox there is usually no keychain: on Linux hush uses the Secret Service, which needs a D-Bus session and a keyring daemon such as GNOME Keyring or KWallet. There, set `HUSH_KEY` to the vault key (the recovery key, or 64 hex digits) and, if the vault is not in the default place (`~/.local/share/hush` on Linux), `HUSH_HOME` to the vault folder. While `HUSH_KEY` is set, hush never reads or writes the OS keychain. To start a new vault on such a machine:
+Servers, containers, WSL and CI usually have no keychain. There, set `HUSH_KEY` to the vault key (the recovery key, or 64 hex digits), and `HUSH_HOME` to the vault folder if it isn't in the default place. While `HUSH_KEY` is set, hush never touches the OS keychain. [docs/install.md](docs/install.md#machines-without-a-keychain) has the details.
 
-```sh
-export HUSH_KEY="$(openssl rand -hex 32)"   # keep this value somewhere safe, such as a password manager
-hush setup
-```
+## Docs
 
-How you keep `HUSH_KEY` out of shell history and other users' reach is up to you; anyone who has it can decrypt the vault.
-
-For hosted apps such as Vercel, the platform keeps its own copy of the production values: run `hush export -e prod --allow-prod` in your own terminal and paste the values into the platform's settings.
-
-## Development
-
-```sh
-cargo test                    # unit tests and end-to-end tests against the built binary
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-python setup/lint/ratchet --base origin/main  # no added code comments, and the module layering in setup/lint/rules/hush-layers.yml
-python -m unittest discover -s setup/lint/tests
-```
-
-The lint needs [ast-grep](https://ast-grep.github.io) 0.51.1 on `PATH` (`pip install ast-grep-cli==0.51.1`); see [setup/lint/README.md](setup/lint/README.md). `features.json` lists every command, and `cargo test` fails when a command or flag is missing from it.
-
-The tests give every case its own vault in a temp folder and a fixed `HUSH_KEY`, so they never touch the real keychain or the real vault. `harness/` holds a slower acceptance suite, written for Windows, whose platform-neutral scenarios also run on Linux, and the Linux Secret Service check; see [harness/README.md](harness/README.md).
-
-## Security
-
-See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+- [Using hush](docs/commands.md): projects, every command and flag, and environments.
+- [The desktop window](docs/desktop-window.md): shortcuts, settings, starting at login, and the measurements.
+- [Coding agents](docs/agents.md): what an agent may run, and the rules to give it.
+- [Installing and setting up](docs/install.md): platforms, first-time setup and moving to a new machine.
+- [How secrets are protected](docs/security.md), and [SECURITY.md](SECURITY.md) to report a vulnerability.
+- [Developing hush](docs/development.md): building, testing and linting.
 
 ## Licence
 

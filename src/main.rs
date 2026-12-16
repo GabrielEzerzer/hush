@@ -1,9 +1,6 @@
 mod config;
-mod crypto;
-mod names;
 mod run;
 mod style;
-mod vault;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
@@ -16,9 +13,11 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zeroize::Zeroizing;
 
-use crate::names::{check_case_clash, check_path_name, check_secret_name, check_secret_value, is_prod};
+use hushvault::names::{check_case_clash, check_path_name, check_secret_name, check_secret_value, is_prod};
+use hushvault::vault::{SecretBuf, Secrets, Vault, dotenv_line};
+use hushvault::{clip, crypto, generate, vault};
+
 use crate::style::{ACCENT, BRAND, DIM, ERR, HEADER, OK, paint};
-use crate::vault::{SecretBuf, Secrets, Vault};
 
 #[derive(Parser)]
 #[command(
@@ -77,10 +76,23 @@ enum Cmd {
     },
     #[command(subcommand, about = "List, create or delete projects")]
     Project(ProjectCmd),
-    #[command(about = "Store a secret, reading the value from a hidden prompt or from stdin")]
-    Set { name: String },
+    #[command(about = "Store a secret from a hidden prompt or stdin, or generate one")]
+    Set {
+        name: String,
+        #[arg(
+            long,
+            help = "Store a random 16-character value without showing it; never replaces a secret"
+        )]
+        generate: bool,
+    },
     #[command(about = "Print a secret's value")]
     Get { name: String },
+    #[command(about = "Copy a secret's value to the clipboard for 30 s, without printing it")]
+    Copy {
+        name: String,
+        #[arg(long, hide = true)]
+        hold: bool,
+    },
     #[command(visible_alias = "ls", about = "List secret names, never values")]
     List,
     #[command(about = "Remove a secret")]
@@ -193,12 +205,23 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             vault::delete_project(&home, name)?;
             eprintln!("{} {}.", paint(OK, "Deleted project"), paint(ACCENT, name));
         }
-        Cmd::Set { ref name } => {
+        Cmd::Set {
+            ref name,
+            generate: random,
+        } => {
             let (vault, project, env) = open(&cli, home)?;
             check_secret_name(name)?;
-            let value = read_value(name)?;
+            let value = if random {
+                generate::generate(crypto::random_byte)
+            } else {
+                read_value(name)?
+            };
             check_secret_value(name, &value)?;
             let replaced = vault.update(&project, &env, |s| {
+                ensure!(
+                    !random || !s.contains_key(name),
+                    "{name} is already in {project}/{env}; nothing stored"
+                );
                 check_case_clash(s.keys().map(String::as_str), name, &format!("{project}/{env}"))?;
                 Ok(s.insert(name.clone(), value).is_some())
             })?;
@@ -222,24 +245,59 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 stdout.write_all(b"\n")?;
             }
             stdout.flush()?;
+            note_use(&vault, &project, &env, [name.as_str()]);
+        }
+        Cmd::Copy { ref name, hold: false } => {
+            let (project, env) = reading_target(&cli)?;
+            let mut args: Vec<OsString> = vec![
+                "--project".into(),
+                project.clone().into(),
+                "--env".into(),
+                env.clone().into(),
+            ];
+            if cli.allow_prod {
+                args.push("--allow-prod".into());
+            }
+            args.extend(["copy".into(), "--hold".into(), "--".into(), name.into()]);
+            let exe = std::env::current_exe().context("finding the hush binary")?;
+            drop(clip::spawn_holder(&exe, &home, &args)?);
+            eprintln!(
+                "{} {} from {}; clears in {} s.",
+                paint(OK, "Copied"),
+                paint(ACCENT, name),
+                paint(DIM, format!("{project}/{env}")),
+                clip::CLEAR_AFTER.as_secs()
+            );
+        }
+        Cmd::Copy { ref name, hold: true } => {
+            let (vault, project, env) = open_for_reading(&cli, home)?;
+            let mut secrets = vault.read(&project, &env)?.unwrap_or_default();
+            let value = secrets
+                .remove(name)
+                .with_context(|| format!("no secret {name} in {project}/{env}"))?;
+            drop(secrets);
+            let _ = vault.record_use(&project, &env, [name.as_str()]);
+            drop(vault);
+            let board = clip::put(&value)?;
+            let _ = writeln!(io::stderr(), "{}", clip::READY);
+            clip::hold(board, &value);
         }
         Cmd::List => {
             let (vault, project, env) = open(&cli, home)?;
-            let secrets = vault.read(&project, &env)?.unwrap_or_default();
-            if secrets.is_empty() {
+            let names = vault.read_names(&project, &env)?.unwrap_or_default();
+            if names.is_empty() {
                 eprintln!("No secrets in {}.", paint(DIM, format!("{project}/{env}")));
             }
-            for name in secrets.keys() {
+            for name in &names {
                 println!("{}", paint(ACCENT, name));
             }
         }
         Cmd::Rm { ref name } => {
             let (vault, project, env) = open(&cli, home)?;
-            vault.update(&project, &env, |s| {
-                s.remove(name)
-                    .map(drop)
-                    .with_context(|| format!("no secret {name} in {project}/{env}"))
-            })?;
+            vault.remove(&project, &env, name)?;
+            if let Err(e) = vault.forget_use(&project, &env, [name.as_str()]) {
+                eprintln!("{}: last-use time not removed: {e}", paint(BRAND, "hush"));
+            }
             eprintln!(
                 "{} {} from {}.",
                 paint(OK, "Removed"),
@@ -275,12 +333,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 );
                 Secrets::new()
             });
+            if !secrets.is_empty() {
+                note_use(&vault, &project, &env, secrets.keys().map(String::as_str));
+            }
             drop(vault);
-            let code = run::run(command, &secrets)?;
+            let code = run::run(command, secrets)?;
             std::process::exit(code);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn note_use<'a>(vault: &Vault, project: &str, env: &str, names: impl IntoIterator<Item = &'a str>) {
+    if let Err(e) = vault.record_use(project, env, names) {
+        eprintln!("{}: last-use time not saved: {e}", paint(BRAND, "hush"));
+    }
 }
 
 fn project_name(cli: &Cli) -> Result<String> {
@@ -318,14 +385,21 @@ fn shows_recovery_key(terminal: bool, agent: bool) -> bool {
     terminal && !agent
 }
 
-fn open_for_reading(cli: &Cli, home: PathBuf) -> Result<(Vault, String, String)> {
+fn reading_target(cli: &Cli) -> Result<(String, String)> {
     if cli.allow_prod {
         refuse_agent("read production secrets")?;
     }
     if is_prod(&cli.env) && !cli.allow_prod {
         bail!("'{}' holds production secrets; pass --allow-prod to read them", cli.env);
     }
-    open(cli, home)
+    let project = project_name(cli)?;
+    check_path_name("environment", &cli.env)?;
+    Ok((project, cli.env.clone()))
+}
+
+fn open_for_reading(cli: &Cli, home: PathBuf) -> Result<(Vault, String, String)> {
+    let (project, env) = reading_target(cli)?;
+    Ok((Vault::open(home)?, project, env))
 }
 
 fn setup(home: PathBuf, recover: bool) -> Result<()> {
@@ -588,23 +662,6 @@ fn dotenv_entries<'a>(file: &std::path::Path, text: &'a str) -> Result<Vec<(usiz
     Ok(out)
 }
 
-fn dotenv_line(name: &str, value: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(name.len() + 2 * value.len() + 3));
-    out.push_str(name);
-    out.push_str("=\"");
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,14 +700,6 @@ mod tests {
             "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
-    }
-
-    #[test]
-    fn a_dotenv_line_leaves_no_freed_copy_of_its_value() {
-        let value = vault::freed_memory::secret(1, "\n\"$\\\n\"$\\");
-        drop(dotenv_line("NAME", &value));
-        drop(value);
-        assert_eq!(vault::freed_memory::freed_with_marker(), 0);
     }
 
     use proptest::prelude::*;

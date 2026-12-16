@@ -1,5 +1,6 @@
 [package]
 name = "hushvault"
+default-run = "hush"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
@@ -9,20 +10,48 @@ repository = "https://github.com/GabrielEzerzer/hush"
 readme = "README.md"
 keywords = ["secrets", "dotenv", "vault", "cli", "encryption"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
-include = ["/src/**/*", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src/**/*", "/setup/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+build = "setup/build.rs"
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "hush"
 path = "src/main.rs"
 
+[[bin]]
+name = "hush-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
+[features]
+gui = [
+    "dep:accesskit_windows",
+    "dep:eframe",
+    "dep:egui",
+    "dep:global-hotkey",
+    "dep:winit",
+    "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_LibraryLoader",
+    "windows-sys/Win32_System_Memory",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_UI_HiDpi",
+    "windows-sys/Win32_UI_Input_KeyboardAndMouse",
+    "windows-sys/Win32_UI_WindowsAndMessaging",
+]
+
 [dependencies]
 anstream = "1"
 anstyle = "1"
 anyhow = "1"
+arboard = { version = "3.7", default-features = false }
 chacha20poly1305 = "0.10"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "6"
 dotenvy = "0.15"
+egui = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "bytemuck"] }
 hex = "0.4"
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +62,10 @@ toml = "0.9"
 which = "8"
 zeroize = "1"
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
+global-hotkey = { version = "0.11", optional = true }
+
 [target.'cfg(windows)'.dependencies.keyring]
 version = "3.6"
 features = ["windows-native"]
@@ -41,14 +74,26 @@ features = ["windows-native"]
 version = "3.6"
 features = ["apple-native"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", optional = true, default-features = false, features = ["x11"] }
+
 [target.'cfg(target_os = "linux")'.dependencies.keyring]
 version = "3.6"
 features = ["sync-secret-service", "crypto-rust", "vendored"]
 
 [target.'cfg(windows)'.dependencies]
+accesskit_windows = { version = "0.29.2", optional = true }
 ctrlc = "3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
 proptest = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

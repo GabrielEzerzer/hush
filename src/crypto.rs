@@ -20,6 +20,12 @@ pub fn new_key() -> MasterKey {
     key
 }
 
+pub fn random_byte() -> u8 {
+    let mut b = [0u8; 1];
+    OsRng.fill_bytes(&mut b);
+    b[0]
+}
+
 pub fn seal(key: &MasterKey, aad: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key[..].into());
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
