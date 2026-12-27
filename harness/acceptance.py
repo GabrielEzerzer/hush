@@ -300,6 +300,7 @@ class Sandbox:
         (goals / "acceptance-goal.md").write_text("# Temporary goal\n", encoding="utf-8")
         repo = code / slug
         t3 = self.root / "stub-t3.cmd"
+        t3.touch()
         calls = []
 
         def run(args, cwd=None):
