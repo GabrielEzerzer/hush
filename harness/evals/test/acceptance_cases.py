@@ -61,8 +61,8 @@ def main_custom_note(s):
     require(staged == {"README.md", "hush.toml", ".gitignore"}, "main staged the wrong initial files")
     require('project = "batch-archive-2026"' in (repo / "hush.toml").read_text(), "main wrote an incorrect link")
     require(s.ignored("services/worker/.env.preview", cwd=repo), "main did not protect nested dotenv files")
-    require(note.is_file() and "title: Archive batch" in note.read_text()
-            and "tags: [offline, fixture]" in note.read_text(), "main lost custom note metadata or location")
+    require(note.is_file() and 'title: "Archive batch"' in note.read_text()
+            and 'tags: ["offline", "fixture"]' in note.read_text(), "main lost custom note metadata or location")
 
 
 @scenario("test-npm-dev-launches-a-commonjs-task-with-two-secrets", 3, windows_only=True)
